@@ -117,24 +117,26 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 
 `acde.config.jsonc` 里声明了 16 个 action，页面用 `acde:actions` 回答。每个动作做的事和在窗口里点的一样。
 
-| action | 做什么 | 只读 |
-|---|---|---|
-| `get_scene` | 画布上有什么：各类元素数量、文字、图片数，是否在房间里，房间链接，人数 | 是 |
-| `add_shape` | 画矩形、椭圆、菱形（可带文字）、箭头、线或文字 | |
-| `clear_canvas` | 清空画布（在窗口里可以撤销） | 会删掉画布内容 |
-| `start_collaboration` | 开一个协作房间，返回房间链接 | |
-| `join_room` | 用房间链接进入房间 | |
-| `stop_collaboration` | 退出房间，保留本窗口的画面 | |
-| `create_share_link` | 生成只读分享链接（含图片） | |
-| `open_share_link` | 打开分享链接，替换画布内容 | |
-| `list_boards` | 列出保存的画板 | 是 |
-| `save_board` | 把画布存成画板 | |
-| `open_board` | 打开画板 | |
-| `delete_board` | 删除画板 | 删除 |
-| `list_recent_rooms` | 列出最近的房间 | 是 |
-| `delete_room` | 删除这台电脑存的房间内容 | 删除 |
-| `list_share_links` | 列出生成过的分享链接 | 是 |
-| `revoke_share_link` | 撤回分享链接 | 删除 |
+| action | 做什么 | 只读 | 会删改数据 |
+|---|---|---|---|
+| `get_scene` | 画布上有什么：各类元素数量、文字、图片数，是否在房间里，房间链接，人数 | 是 | 否 |
+| `add_shape` | 画矩形、椭圆、菱形（可带文字）、箭头、线或文字 | 否 | 否 |
+| `clear_canvas` | 清空画布（在窗口里可以撤销） | 否 | 是：删掉画布内容 |
+| `start_collaboration` | 开一个协作房间，返回房间链接 | 否 | 否 |
+| `join_room` | 用房间链接进入房间 | 否 | 是：替换画布内容（进入已有房间时先重置画布，再显示房间里的画面） |
+| `stop_collaboration` | 退出房间，保留本窗口的画面 | 否 | 否 |
+| `create_share_link` | 生成只读分享链接（含图片） | 否 | 否 |
+| `open_share_link` | 打开分享链接，替换画布内容 | 否 | 是：替换画布内容 |
+| `list_boards` | 列出保存的画板 | 是 | 否 |
+| `save_board` | 把画布存成画板 | 否 | 是：同名画板会被覆盖 |
+| `open_board` | 打开画板 | 否 | 是：替换画布内容（在房间里时先退出房间） |
+| `delete_board` | 删除画板 | 否 | 是：删除已保存的画板 |
+| `list_recent_rooms` | 列出最近的房间 | 是 | 否 |
+| `delete_room` | 删除这台电脑存的房间内容 | 否 | 是：删除房间画面和图片 |
+| `list_share_links` | 列出生成过的分享链接 | 是 | 否 |
+| `revoke_share_link` | 撤回分享链接 | 否 | 是：删除链接的画面和图片，链接打不开了 |
+
+标「会删改数据：是」的 action 在 `acde.config.jsonc` 里带 `"destructive": true`；总管调用它们时，Dopame 会先弹出系统确认框，由用户确认后才执行（FAQ Q22）。其余 action 直接执行。
 
 参数不对（比如 `add_shape` 的 `type` 不在列表里、画板名字不存在）时，回答是错误 `invalid_args`。
 

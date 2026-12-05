@@ -63,7 +63,9 @@
         "properties": { "link": { "type": "string" } },
         "required": ["link"],
         "additionalProperties": false
-      }
+      },
+      // Joining an existing room resets the canvas and shows the room's drawing instead.
+      "annotations": { "destructive": true }
     },
     {
       "name": "stop_collaboration",
@@ -89,7 +91,9 @@
         "properties": { "name": { "type": "string", "minLength": 1, "maxLength": 100 } },
         "required": ["name"],
         "additionalProperties": false
-      }
+      },
+      // A saved board with the same name is overwritten.
+      "annotations": { "destructive": true }
     },
     {
       "name": "open_board",
@@ -98,7 +102,9 @@
         "type": "object",
         "properties": { "name": { "type": "string" }, "id": { "type": "string" } },
         "additionalProperties": false
-      }
+      },
+      // Replaces what is on the canvas with the saved board.
+      "annotations": { "destructive": true }
     },
     {
       "name": "delete_board",
@@ -152,7 +158,9 @@
         "properties": { "link": { "type": "string" } },
         "required": ["link"],
         "additionalProperties": false
-      }
+      },
+      // Replaces what is on the canvas with the shared drawing.
+      "annotations": { "destructive": true }
     }
   ],
   "optional": [],

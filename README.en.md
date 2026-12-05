@@ -117,24 +117,26 @@ All in menu → "My boards…", in three tabs. Each has a UI, agent actions and 
 
 `acde.config.jsonc` declares 16 actions, answered by the page through `acde:actions`. Each does what the same click in the window does.
 
-| Action | What it does | Read only |
-|---|---|---|
-| `get_scene` | What is on the canvas: elements by type, texts, images, whether in a room, the room link, number of people | yes |
-| `add_shape` | Draw a rectangle, ellipse or diamond (with optional text), an arrow, a line or a text | |
-| `clear_canvas` | Clear the canvas (can be undone in the window) | removes the canvas content |
-| `start_collaboration` | Start a room and return its link | |
-| `join_room` | Join a room by its link | |
-| `stop_collaboration` | Leave the room, keeping this window's drawing | |
-| `create_share_link` | Make a read-only share link (images included) | |
-| `open_share_link` | Open a share link; it replaces the canvas | |
-| `list_boards` | List the saved boards | yes |
-| `save_board` | Save the canvas as a board | |
-| `open_board` | Open a board | |
-| `delete_board` | Delete a board | deletes |
-| `list_recent_rooms` | List the recent rooms | yes |
-| `delete_room` | Delete what this computer stores of a room | deletes |
-| `list_share_links` | List the share links made here | yes |
-| `revoke_share_link` | Withdraw a share link | deletes |
+| Action | What it does | Read only | Changes or deletes data |
+|---|---|---|---|
+| `get_scene` | What is on the canvas: elements by type, texts, images, whether in a room, the room link, number of people | yes | No |
+| `add_shape` | Draw a rectangle, ellipse or diamond (with optional text), an arrow, a line or a text | no | No |
+| `clear_canvas` | Clear the canvas (can be undone in the window) | no | Yes: removes the canvas content |
+| `start_collaboration` | Start a room and return its link | no | No |
+| `join_room` | Join a room by its link | no | Yes: replaces the canvas content (joining an existing room resets the canvas and shows the room's drawing) |
+| `stop_collaboration` | Leave the room, keeping this window's drawing | no | No |
+| `create_share_link` | Make a read-only share link (images included) | no | No |
+| `open_share_link` | Open a share link; it replaces the canvas | no | Yes: replaces the canvas content |
+| `list_boards` | List the saved boards | yes | No |
+| `save_board` | Save the canvas as a board | no | Yes: a board with the same name is overwritten |
+| `open_board` | Open a board | no | Yes: replaces the canvas content (leaves the room first if in one) |
+| `delete_board` | Delete a board | no | Yes: deletes a saved board |
+| `list_recent_rooms` | List the recent rooms | yes | No |
+| `delete_room` | Delete what this computer stores of a room | no | Yes: deletes the room's drawing and images |
+| `list_share_links` | List the share links made here | yes | No |
+| `revoke_share_link` | Withdraw a share link | no | Yes: deletes the link's drawing and images, so the link opens nothing |
+
+Actions marked "Yes" carry `"destructive": true` in `acde.config.jsonc`; when the agent calls one, Dopame stops at a system confirm dialog first (FAQ Q22). The others run directly.
 
 Bad arguments (an `add_shape` `type` not in the list, a board name that does not exist) answer the error `invalid_args`.
 
