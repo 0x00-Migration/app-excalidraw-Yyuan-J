@@ -106,14 +106,73 @@ const handlers = {
 		return { link: await hook.createShareLink(), scene: sceneInfo(hook) };
 	},
 
+	// New features (patch 0006): saved boards, recent rooms, deleting a room, share links.
+	async list_boards() {
+		return { boards: await (await app()).boards.list() };
+	},
+
+	async save_board({ name }) {
+		const hook = await app();
+		return { board: await hook.boards.save(String(name || "")), boards: await hook.boards.list() };
+	},
+
+	async open_board({ name, id }) {
+		const hook = await app();
+		const boards = await hook.boards.list();
+		const board = boards.find((b) => (id ? b.id === id : b.name === name));
+		if (!board) throw new Error(`no board ${id || name}: must be one of ${boards.map((b) => b.name).join(", ") || "(none)"}`);
+		await hook.boards.open(board.id);
+		return { board, scene: sceneInfo(hook) };
+	},
+
+	async delete_board({ name, id }) {
+		const hook = await app();
+		const boards = await hook.boards.list();
+		const board = boards.find((b) => (id ? b.id === id : b.name === name));
+		if (!board) throw new Error(`no board ${id || name}: must be one of ${boards.map((b) => b.name).join(", ") || "(none)"}`);
+		await hook.boards.delete(board.id);
+		return { boards: await hook.boards.list() };
+	},
+
+	async list_recent_rooms() {
+		return { rooms: (await app()).rooms.list() };
+	},
+
+	async delete_room({ roomId }) {
+		const hook = await app();
+		if (!hook.rooms.list().some((room) => room.roomId === roomId)) {
+			throw new Error(`no recent room ${roomId}: must be one of ${hook.rooms.list().map((r) => r.roomId).join(", ") || "(none)"}`);
+		}
+		await hook.rooms.delete(roomId);
+		return { rooms: hook.rooms.list(), scene: sceneInfo(hook) };
+	},
+
+	async list_share_links() {
+		return { links: (await app()).shareLinks.list() };
+	},
+
+	async revoke_share_link({ id }) {
+		const hook = await app();
+		if (!hook.shareLinks.list().some((link) => link.id === id)) {
+			throw new Error(`no share link ${id}: must be one of ${hook.shareLinks.list().map((l) => l.id).join(", ") || "(none)"}`);
+		}
+		await hook.shareLinks.revoke(id);
+		return { links: hook.shareLinks.list() };
+	},
+
 	async open_share_link({ link }) {
 		const hook = await app();
 		const hash = hook.openLink(String(link || ""));
 		if (!hash.startsWith("#json=")) throw new Error("this is a room link, not a share link: use join_room");
-		// The drawing replaces the canvas once it is fetched and decrypted.
-		const version = () => hook.api.getSceneElementsIncludingDeleted().reduce((sum, e) => sum + e.version + e.id.length, 0);
-		const before = version();
-		for (let i = 0; i < 200 && version() === before; i++) await wait(50);
+		// The drawing replaces the canvas once it is fetched and decrypted (a share link is
+		// never of an empty canvas).
+		hook.api.updateScene({ elements: [], captureUpdate: "NEVER" });
+		for (let i = 0; i < 300 && hook.api.getSceneElements().length === 0; i++) {
+			// When the window still has a saved drawing, Excalidraw first asks whether the link
+			// may replace it; this action is that request, so it answers yes.
+			document.querySelector(".OverwriteConfirm__Description button")?.click();
+			await wait(50);
+		}
 		await wait(300);
 		return sceneInfo(hook);
 	},

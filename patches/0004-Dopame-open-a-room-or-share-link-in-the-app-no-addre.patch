@@ -1,7 +1,7 @@
 From eb995a13cebd163d3b8d6599211ad3038ed8b54b Mon Sep 17 00:00:00 2001
 From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 11:41:00 +0800
-Subject: [PATCH 4/5] Dopame: open a room or share link in the app (no address
+Subject: [PATCH 4/6] Dopame: open a room or share link in the app (no address
  bar), and a hook for the app's agent actions
 
 ---

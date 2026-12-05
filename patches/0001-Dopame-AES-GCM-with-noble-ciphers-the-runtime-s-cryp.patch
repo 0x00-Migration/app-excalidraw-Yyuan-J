@@ -1,7 +1,7 @@
 From 27bb43fb637e30e0952a82c67337900955ac5280 Mon Sep 17 00:00:00 2001
 From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 11:32:22 +0800
-Subject: [PATCH 1/5] Dopame: AES-GCM with @noble/ciphers (the runtime's
+Subject: [PATCH 1/6] Dopame: AES-GCM with @noble/ciphers (the runtime's
  crypto.subtle has only digest)
 
 ---

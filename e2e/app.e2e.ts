@@ -195,3 +195,180 @@ test('the agent draws, starts and leaves a room, and shares a link', async ({ ap
   expect(wrong.ok).toBeFalsy()
   expect(wrong.error.code).toBe('invalid_args')
 })
+
+// ---- New features (patch 0006): My boards ------------------------------------------
+
+const MY_BOARDS = /^(我的画板…|My boards…)$/
+const DELETE = /^(删除|Delete)$/
+
+const openMyBoards = async (app: AppWindow, tab?: RegExp) => {
+  await app.locator('[data-testid="main-menu-trigger"]').click()
+  await app.getByRole('menuitem', { name: MY_BOARDS }).click()
+  if (tab) await app.getByRole('tab', { name: tab }).click()
+}
+
+// The confirmation the dialog asks (Excalidraw's own confirm dialog).
+const confirmIn = (app: AppWindow, name: RegExp) =>
+  app.locator('.OverwriteConfirm').getByRole('button', { name }).click()
+
+test('a board saved under a name opens again, also after the window reopens', async ({ app, acde }) => {
+  await ready(app!)
+  await action(acde, 'add_shape', { type: 'rectangle', x: 0, y: 0, text: 'Plan A' })
+  await action(acde, 'add_shape', { type: 'ellipse', x: 300, y: 0 })
+  await openMyBoards(app!)
+  const dialog = app!.getByRole('dialog')
+  await dialog.getByRole('textbox').fill('Week plan')
+  await dialog.getByRole('button', { name: /^(保存|Save)$/ }).click()
+  await expect(dialog.getByRole('listitem', { name: 'Week plan' })).toHaveCount(1)
+  await app!.keyboard.press('Escape')
+
+  await action(acde, 'clear_canvas')
+  await app!.reload()
+  await ready(app!)
+  await openMyBoards(app!)
+  const item = app!.getByRole('dialog').getByRole('listitem', { name: 'Week plan' })
+  await expect(item).toContainText(/3/)
+  await item.getByRole('button', { name: /^(打开|Open)$/ }).click()
+  await expect.poll(async () => (await scene(acde)).elements, { timeout: 10000 }).toBe(3)
+  expect((await scene(acde)).texts).toEqual(['Plan A'])
+
+  // Deleting asks first.
+  await openMyBoards(app!)
+  await app!.getByRole('dialog').getByRole('listitem', { name: 'Week plan' }).getByRole('button', { name: DELETE }).click()
+  await confirmIn(app!, DELETE)
+  await expect(app!.getByText(/^(还没有保存的画板。|No saved boards yet\.)$/)).toBeVisible()
+  expect((await action(acde, 'list_boards')).boards).toEqual([])
+})
+
+test('recent rooms are listed, and deleting one removes it from this computer', async ({ app, acde }) => {
+  await ready(app!)
+  await action(acde, 'add_shape', { type: 'diamond', x: 0, y: 0, text: 'Room data' })
+  const started = await action(acde, 'start_collaboration')
+  const roomId = started.roomLink.match(/#room=([^,]+),/)[1]
+  await waitForRoomSaved(app!)
+  await action(acde, 'stop_collaboration')
+
+  await openMyBoards(app!, /^(最近的房间|Recent rooms)$/)
+  const item = app!.getByRole('dialog').getByRole('listitem', { name: roomId })
+  await expect(item).toHaveCount(1)
+  await item.getByRole('button', { name: DELETE }).click()
+  await confirmIn(app!, DELETE)
+  await expect(app!.getByText(/^(还没有房间。|No rooms yet\.)/)).toBeVisible()
+  expect(await app!.evaluate<number>(`fetch('/api/scenes/${roomId}').then((r) => r.status)`)).toBe(404)
+  expect((await action(acde, 'list_recent_rooms')).rooms).toEqual([])
+})
+
+test('a share link can be copied again from the list and withdrawn', async ({ app, acde }) => {
+  await ready(app!)
+  await action(acde, 'add_shape', { type: 'rectangle', x: 0, y: 0, text: 'To share' })
+  const { link } = await action(acde, 'create_share_link')
+  const id = link.match(/#json=([^,]+),/)[1]
+
+  await openMyBoards(app!, /^(分享链接|Share links)$/)
+  const item = app!.getByRole('dialog').getByRole('listitem', { name: id })
+  await item.getByRole('button', { name: /^(复制|Copy)$/ }).click()
+  await expect.poll(() => acde.clipboard()).toBe(link)
+
+  await item.getByRole('button', { name: /^(撤回|Withdraw)$/ }).click()
+  await confirmIn(app!, /^(撤回|Withdraw)$/)
+  await expect(app!.getByText(/^(还没有分享链接。|No share links yet\.)/)).toBeVisible()
+  expect(await app!.evaluate<number>(`fetch('/api/v2/${id}').then((r) => r.status)`)).toBe(404)
+})
+
+test('the agent saves, opens and deletes boards, and manages rooms and links', async ({ app, acde }) => {
+  await ready(app!)
+  await action(acde, 'add_shape', { type: 'text', x: 0, y: 0, text: 'Agent board' })
+  const saved = await action(acde, 'save_board', { name: 'Agent' })
+  expect(saved.boards.map((b: any) => b.name)).toEqual(['Agent'])
+  await action(acde, 'clear_canvas')
+  const opened = await action(acde, 'open_board', { name: 'Agent' })
+  expect(opened.scene.texts).toEqual(['Agent board'])
+  const missing: any = await acde.action('excalidraw', 'open_board', { name: 'Nope' })
+  expect(missing.error.code).toBe('invalid_args')
+
+  const { link } = await action(acde, 'create_share_link')
+  const links = (await action(acde, 'list_share_links')).links
+  expect(links.map((l: any) => l.link)).toEqual([link])
+  expect((await action(acde, 'revoke_share_link', { id: links[0].id })).links).toEqual([])
+
+  const room = await action(acde, 'start_collaboration')
+  const roomId = room.roomLink.match(/#room=([^,]+),/)[1]
+  expect((await action(acde, 'list_recent_rooms')).rooms.map((r: any) => r.roomId)).toEqual([roomId])
+  const deleted = await action(acde, 'delete_room', { roomId })
+  expect(deleted.rooms).toEqual([])
+  expect(deleted.scene.collaborating).toBe(false)
+
+  expect((await action(acde, 'delete_board', { name: 'Agent' })).boards).toEqual([])
+})
+
+// README "每个动作怎么测 / How to test each action": the same calls in the same order, and
+// each result checked against what the table says.
+test('the action table of the README holds, step by step', async ({ app, acde }) => {
+  await ready(app!)
+  // 1
+  const s1 = await action(acde, 'get_scene')
+  expect(s1.elements).toBe(0)
+  expect(s1.collaborating).toBe(false)
+  // 2
+  const s2 = await action(acde, 'add_shape', { type: 'rectangle', x: 0, y: 0, width: 240, height: 120, text: 'Plan' })
+  expect(s2.added[0].type).toBe('rectangle')
+  expect(s2.scene.elements).toBe(2)
+  // 3
+  expect((await action(acde, 'add_shape', { type: 'arrow', x: 260, y: 60, width: 160, height: 0 })).scene.elements).toBe(3)
+  // 4
+  const s4 = await action(acde, 'add_shape', { type: 'text', x: 440, y: 50, text: 'Done' })
+  expect(s4.scene.elements).toBe(4)
+  expect(s4.scene.texts).toEqual(['Plan', 'Done'])
+  // 5
+  const s5 = await action(acde, 'start_collaboration')
+  expect(s5.collaborating).toBe(true)
+  expect(s5.roomLink).toMatch(/#room=[0-9a-f]{20},[A-Za-z0-9_-]{22}$/)
+  const roomId = s5.roomLink.match(/#room=([^,]+),/)[1]
+  // 6
+  const s6 = await action(acde, 'stop_collaboration')
+  expect(s6.collaborating).toBe(false)
+  expect(s6.elements).toBe(4)
+  // 7
+  await action(acde, 'clear_canvas')
+  const s7 = await action(acde, 'join_room', { link: s5.roomLink })
+  expect(s7.collaborating).toBe(true)
+  await expect.poll(async () => (await scene(acde)).elements, { timeout: 15000 }).toBe(4)
+  // 8
+  expect((await action(acde, 'stop_collaboration')).collaborating).toBe(false)
+  // 9
+  const s9 = await action(acde, 'create_share_link')
+  expect(s9.link).toMatch(/#json=[A-Za-z0-9_-]+,[A-Za-z0-9_-]{22}$/)
+  const linkId = s9.link.match(/#json=([^,]+),/)[1]
+  // 10
+  expect((await action(acde, 'clear_canvas')).elements).toBe(0)
+  // 11
+  const s11 = await action(acde, 'open_share_link', { link: s9.link })
+  expect(s11.elements).toBe(4)
+  expect(s11.texts).toEqual(['Plan', 'Done'])
+  // 12
+  const s12 = await action(acde, 'save_board', { name: 'Plan' })
+  expect(s12.board.name).toBe('Plan')
+  expect(s12.board.elements).toBe(4)
+  // 13
+  await action(acde, 'clear_canvas')
+  const s13 = await action(acde, 'open_board', { name: 'Plan' })
+  expect(s13.scene.elements).toBe(4)
+  // 14
+  const s14 = await action(acde, 'list_boards')
+  expect(s14.boards.map((b: any) => [b.name, b.elements])).toEqual([['Plan', 4]])
+  // 15
+  expect((await action(acde, 'list_recent_rooms')).rooms.map((r: any) => r.roomId)).toEqual([roomId])
+  // 16
+  expect((await action(acde, 'list_share_links')).links.map((l: any) => l.id)).toEqual([linkId])
+  // 17
+  expect((await action(acde, 'revoke_share_link', { id: linkId })).links).toEqual([])
+  expect(await app!.evaluate<number>(`fetch('/api/v2/${linkId}').then((r) => r.status)`)).toBe(404)
+  // 18
+  expect((await action(acde, 'delete_room', { roomId })).rooms).toEqual([])
+  expect(await app!.evaluate<number>(`fetch('/api/scenes/${roomId}').then((r) => r.status)`)).toBe(404)
+  // 19
+  expect((await action(acde, 'delete_board', { name: 'Plan' })).boards).toEqual([])
+  // 20
+  const s20: any = await acde.action('excalidraw', 'add_shape', { type: 'star' })
+  expect(s20.error.code).toBe('invalid_args')
+})

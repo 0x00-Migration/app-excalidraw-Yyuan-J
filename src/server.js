@@ -11,7 +11,7 @@
 //
 // It listens on PORT; the Dopame runtime turns that into the app's private socket.
 import http from "node:http";
-import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { readFile, writeFile, rename } from "node:fs/promises";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,7 @@ const dirs = {
 	scenes: join(data, "scenes"),
 	files: join(data, "files"),
 	links: join(data, "links"),
+	boards: join(data, "boards"),
 };
 for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
 
@@ -106,6 +107,7 @@ const withLock = (id, work) => {
 
 const api = async (request, response, url) => {
 	const parts = url.pathname.split("/").filter(Boolean); // ["api", ...]
+	if ((await features(request, response, parts)) !== false) return;
 
 	// GET /api/scenes/<room>, PUT /api/scenes/<room>?rev=<n>
 	if (parts[1] === "scenes" && parts.length === 3 && SAFE.test(parts[2])) {
@@ -165,6 +167,68 @@ const api = async (request, response, url) => {
 	}
 
 	send(response, 404, { error: "not found" });
+};
+
+// New features (not in upstream): saved boards, and deleting a room or a share link.
+//   GET    /api/boards               -> { boards: [{ id, name, updated, elements }] }, newest first
+//   GET    /api/boards/<id>          -> { id, name, updated, elements, scene } (scene: .excalidraw JSON)
+//   PUT    /api/boards/<id>          <- { name, elements, scene }
+//   DELETE /api/boards/<id>
+//   DELETE /api/scenes/<room>        the room's scene and its image files
+//   DELETE /api/v2/<id>              a share link and its image files
+// Boards are kept as plain .excalidraw JSON: they never leave this computer, unlike rooms
+// and links, which other windows read through ids and keys.
+const boardFile = (id) => join(dirs.boards, `${id}.json`);
+const MAX_BOARD = 50 * 1024 * 1024;
+
+const features = async (request, response, parts) => {
+	if (parts[1] === "boards") {
+		if (parts.length === 2 && request.method === "GET") {
+			const boards = [];
+			for (const name of readdirSync(dirs.boards)) {
+				if (!name.endsWith(".json")) continue;
+				try {
+					const { id, name: title, updated, elements } = JSON.parse(await readFile(join(dirs.boards, name), "utf8"));
+					boards.push({ id, name: title, updated, elements });
+				} catch {}
+			}
+			boards.sort((a, b) => b.updated - a.updated);
+			return send(response, 200, { boards });
+		}
+		if (parts.length === 3 && SAFE.test(parts[2])) {
+			const file = boardFile(parts[2]);
+			if (request.method === "GET") {
+				if (!existsSync(file)) return send(response, 404, { error: "not found" });
+				return send(response, 200, await readFile(file));
+			}
+			if (request.method === "PUT") {
+				const body = JSON.parse((await readBody(request, MAX_BOARD)).toString("utf8"));
+				const name = String(body.name || "").trim().slice(0, 100);
+				if (!name || typeof body.scene !== "string") return send(response, 400, { error: "name and scene are needed" });
+				const board = { id: parts[2], name, updated: Date.now(), elements: Number(body.elements) || 0, scene: body.scene };
+				await writeAtomic(file, JSON.stringify(board));
+				const { scene, ...meta } = board;
+				return send(response, 200, meta);
+			}
+			if (request.method === "DELETE") {
+				rmSync(file, { force: true });
+				return send(response, 200, { ok: true });
+			}
+		}
+	}
+	if (request.method === "DELETE" && parts.length === 3 && SAFE.test(parts[2])) {
+		if (parts[1] === "scenes") {
+			rmSync(sceneFile(parts[2]), { force: true });
+			rmSync(join(dirs.files, "rooms", parts[2]), { recursive: true, force: true });
+			return send(response, 200, { ok: true });
+		}
+		if (parts[1] === "v2") {
+			rmSync(join(dirs.links, parts[2]), { force: true });
+			rmSync(join(dirs.files, "shareLinks", parts[2]), { recursive: true, force: true });
+			return send(response, 200, { ok: true });
+		}
+	}
+	return false;
 };
 
 const serveStatic = (request, response, url) => {

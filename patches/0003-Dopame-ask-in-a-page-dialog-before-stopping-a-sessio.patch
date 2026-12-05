@@ -1,7 +1,7 @@
 From 95a0ce5230409dd968e1eb3eae6e35ccf1bab08d Mon Sep 17 00:00:00 2001
 From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 11:32:23 +0800
-Subject: [PATCH 3/5] Dopame: ask in a page dialog before stopping a session
+Subject: [PATCH 3/6] Dopame: ask in a page dialog before stopping a session
  (no window.confirm)
 
 ---

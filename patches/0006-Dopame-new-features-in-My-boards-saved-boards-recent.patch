@@ -1,0 +1,964 @@
+From 836d2776868f7b491ab96a55632ada0c22796075 Mon Sep 17 00:00:00 2001
+From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:24:36 +0800
+Subject: [PATCH 6/6] Dopame: new features in My boards: saved boards, recent
+ rooms, deleting a room, share links (copy, withdraw)
+
+---
+ excalidraw-app/App.tsx                       |  89 ++++-
+ excalidraw-app/components/AppMainMenu.tsx    |  17 +-
+ excalidraw-app/components/OpenLinkDialog.tsx |  25 +-
+ excalidraw-app/dopame/MyBoardsDialog.scss    |  89 +++++
+ excalidraw-app/dopame/MyBoardsDialog.tsx     | 322 +++++++++++++++++++
+ excalidraw-app/dopame/features.ts            | 179 +++++++++++
+ packages/excalidraw/locales/en.json          |  35 ++
+ packages/excalidraw/locales/zh-CN.json       |  35 ++
+ 8 files changed, 765 insertions(+), 26 deletions(-)
+ create mode 100644 excalidraw-app/dopame/MyBoardsDialog.scss
+ create mode 100644 excalidraw-app/dopame/MyBoardsDialog.tsx
+ create mode 100644 excalidraw-app/dopame/features.ts
+
+diff --git a/excalidraw-app/App.tsx b/excalidraw-app/App.tsx
+index 3354062..ad9ec07 100644
+--- a/excalidraw-app/App.tsx
++++ b/excalidraw-app/App.tsx
+@@ -95,6 +95,7 @@ import {
+ } from "./app_constants";
+ import { APP_ROUTES } from "./app_routes";
+ import Collab, {
++  activeRoomLinkAtom,
+   collabAPIAtom,
+   collabStopConfirmAtom,
+   isCollaboratingAtom,
+@@ -132,7 +133,20 @@ import { isBrowserStorageStateNewer } from "./data/tabSync";
+ import { ShareDialog, shareDialogStateAtom } from "./share/ShareDialog";
+ import CollabError, { collabErrorIndicatorAtom } from "./collab/CollabError";
+ import { StopCollabDialog } from "./collab/StopCollabDialog";
+-import { OpenLinkDialog, linkHash } from "./components/OpenLinkDialog";
++import { OpenLinkDialog, openLinkInApp } from "./components/OpenLinkDialog";
++import { MyBoardsDialog } from "./dopame/MyBoardsDialog";
++import {
++  deleteBoard,
++  deleteRoom,
++  listBoards,
++  listRecentRooms,
++  listShareLinks,
++  openBoard,
++  rememberRoom,
++  rememberShareLink,
++  revokeShareLink,
++  saveBoard,
++} from "./dopame/features";
+ import { useHandleAppTheme } from "./useHandleAppTheme";
+ import { getPreferredLanguage } from "./app-language/language-detector";
+ import { useAppLangCode } from "./app-language/language-state";
+@@ -802,6 +816,8 @@ const ExcalidrawWrapper = () => {
+ 
+       if (url) {
+         setLatestShareableLink(url);
++        // Dopame OS: for "My boards" > Share links
++        rememberShareLink(url, exportedElements.length);
+       }
+     } catch (error: any) {
+       if (error.name !== "AbortError") {
+@@ -816,9 +832,26 @@ const ExcalidrawWrapper = () => {
+     }
+   };
+ 
++  // Dopame OS: leave the room and keep the drawing, answering the dialog that asks first
++  // (used by the agent's stop_collaboration and by "My boards").
++  const leaveRoomKeepingDrawing = useCallback(async () => {
++    const stopped = collabAPI?.stopCollaboration(true);
++    appJotaiStore.get(collabStopConfirmAtom)?.resolve(true);
++    appJotaiStore.set(collabStopConfirmAtom, null);
++    await stopped;
++  }, [collabAPI]);
++
++  // Dopame OS: remember the rooms this app joins, for "My boards" > Recent rooms.
++  const activeRoomLink = useAtomValue(activeRoomLinkAtom);
++  useEffect(() => {
++    if (activeRoomLink) {
++      rememberRoom(activeRoomLink);
++    }
++  }, [activeRoomLink]);
++
+   // Dopame OS: what the app's actions for the system agent (actions.js of the Dopame app)
+-  // and its tests use: the editor's own API, the collaboration API, and the two things
+-  // this file adds on top of them, a share link and opening a link.
++  // and its tests use: the editor's own API, the collaboration API, and what this app
++  // adds on top of them (share links, opening a link, the features of "My boards").
+   useEffect(() => {
+     if (!excalidrawAPI) {
+       return;
+@@ -827,13 +860,7 @@ const ExcalidrawWrapper = () => {
+       api: excalidrawAPI,
+       collab: () => collabAPI,
+       convertToExcalidrawElements,
+-      // Stop the session and keep the drawing, answering the dialog that asks first.
+-      stopCollaboration: async () => {
+-        const stopped = collabAPI?.stopCollaboration(true);
+-        appJotaiStore.get(collabStopConfirmAtom)?.resolve(true);
+-        appJotaiStore.set(collabStopConfirmAtom, null);
+-        await stopped;
+-      },
++      stopCollaboration: leaveRoomKeepingDrawing,
+       createShareLink: async () => {
+         const elements = excalidrawAPI.getSceneElements();
+         if (!elements.length) {
+@@ -847,22 +874,42 @@ const ExcalidrawWrapper = () => {
+         if (errorMessage || !url) {
+           throw new Error(errorMessage || "no link");
+         }
++        rememberShareLink(url, elements.length);
+         return url;
+       },
+       openLink: (link: string) => {
+-        const hash = linkHash(link);
++        const hash = openLinkInApp(link);
+         if (!hash) {
+           throw new Error(t("openLink.invalid"));
+         }
+-        if (window.location.hash === hash) {
+-          window.dispatchEvent(new HashChangeEvent("hashchange"));
+-        } else {
+-          window.location.hash = hash;
+-        }
+         return hash;
+       },
++      boards: {
++        list: listBoards,
++        save: (name: string) => saveBoard(excalidrawAPI, name),
++        open: async (id: string) => {
++          if (collabAPI?.isCollaborating()) {
++            await leaveRoomKeepingDrawing();
++          }
++          return openBoard(excalidrawAPI, id);
++        },
++        delete: deleteBoard,
++      },
++      rooms: {
++        list: listRecentRooms,
++        delete: async (roomId: string) => {
++          if (
++            collabAPI?.isCollaborating() &&
++            window.location.hash.startsWith(`#room=${roomId},`)
++          ) {
++            await leaveRoomKeepingDrawing();
++          }
++          await deleteRoom(roomId);
++        },
++      },
++      shareLinks: { list: listShareLinks, revoke: revokeShareLink },
+     };
+-  }, [excalidrawAPI, collabAPI]);
++  }, [excalidrawAPI, collabAPI, leaveRoomKeepingDrawing]);
+   const renderCustomStats = (
+     elements: readonly NonDeletedExcalidrawElement[],
+     appState: UIAppState,
+@@ -1124,6 +1171,14 @@ const ExcalidrawWrapper = () => {
+ 
+         <StopCollabDialog />
+         <OpenLinkDialog />
++        {excalidrawAPI && (
++          <MyBoardsDialog
++            excalidrawAPI={excalidrawAPI}
++            isCollaborating={isCollaborating}
++            onJoinLink={openLinkInApp}
++            onLeaveRoom={leaveRoomKeepingDrawing}
++          />
++        )}
+         <ShareDialog
+           collabAPI={collabAPI}
+           onExportToBackend={async () => {
+diff --git a/excalidraw-app/components/AppMainMenu.tsx b/excalidraw-app/components/AppMainMenu.tsx
+index fb2ea48..0662969 100644
+--- a/excalidraw-app/components/AppMainMenu.tsx
++++ b/excalidraw-app/components/AppMainMenu.tsx
+@@ -1,4 +1,8 @@
+-import { eyeIcon, LinkIcon } from "@excalidraw/excalidraw/components/icons";
++import {
++  eyeIcon,
++  LibraryIcon,
++  LinkIcon,
++} from "@excalidraw/excalidraw/components/icons";
+ import { useI18n } from "@excalidraw/excalidraw/i18n";
+ import { MainMenu } from "@excalidraw/excalidraw/index";
+ import React from "react";
+@@ -10,7 +14,10 @@ import type { Theme } from "@excalidraw/element/types";
+ import { useSetAtom } from "../app-jotai";
+ import { LanguageList } from "../app-language/LanguageList";
+ 
++import { myBoardsDialogAtom } from "../dopame/MyBoardsDialog";
++
+ import { saveDebugState } from "./DebugCanvas";
++
+ import { openLinkDialogAtom } from "./OpenLinkDialog";
+ 
+ export const AppMainMenu: React.FC<{
+@@ -22,10 +29,18 @@ export const AppMainMenu: React.FC<{
+ }> = React.memo((props) => {
+   const { t } = useI18n();
+   const setOpenLinkDialog = useSetAtom(openLinkDialogAtom);
++  const setMyBoardsDialog = useSetAtom(myBoardsDialogAtom);
+   return (
+     <MainMenu>
+       <MainMenu.DefaultItems.LoadScene />
+       <MainMenu.DefaultItems.SaveToActiveFile />
++      {/* Dopame OS: saved boards, recent rooms and share links */}
++      <MainMenu.Item
++        icon={LibraryIcon}
++        onSelect={() => setMyBoardsDialog("boards")}
++      >
++        {t("dopame.menu")}
++      </MainMenu.Item>
+       <MainMenu.DefaultItems.Export />
+       <MainMenu.DefaultItems.SaveAsImage />
+       {props.isCollabEnabled && (
+diff --git a/excalidraw-app/components/OpenLinkDialog.tsx b/excalidraw-app/components/OpenLinkDialog.tsx
+index 0c1aafa..cd53f3a 100644
+--- a/excalidraw-app/components/OpenLinkDialog.tsx
++++ b/excalidraw-app/components/OpenLinkDialog.tsx
+@@ -24,6 +24,21 @@ export const linkHash = (text: string) => {
+   return match ? `#${match[1]}` : null;
+ };
+ 
++// Opens a room or share link in this window; null when the text is neither.
++export const openLinkInApp = (text: string) => {
++  const hash = linkHash(text);
++  if (!hash) {
++    return null;
++  }
++  if (window.location.hash === hash) {
++    // the same link again (say, after stopping the session): open it anew
++    window.dispatchEvent(new HashChangeEvent("hashchange"));
++  } else {
++    window.location.hash = hash;
++  }
++  return hash;
++};
++
+ export const OpenLinkDialog = () => {
+   const [isOpen, setOpen] = useAtom(openLinkDialogAtom);
+   const [value, setValue] = useState("");
+@@ -40,18 +55,12 @@ export const OpenLinkDialog = () => {
+   };
+ 
+   const open = () => {
+-    const hash = linkHash(value);
+-    if (!hash) {
++    if (!linkHash(value)) {
+       setError(true);
+       return;
+     }
+     close();
+-    if (window.location.hash === hash) {
+-      // the same link again (say, after stopping the session): open it anew
+-      window.dispatchEvent(new HashChangeEvent("hashchange"));
+-    } else {
+-      window.location.hash = hash;
+-    }
++    openLinkInApp(value);
+   };
+ 
+   return (
+diff --git a/excalidraw-app/dopame/MyBoardsDialog.scss b/excalidraw-app/dopame/MyBoardsDialog.scss
+new file mode 100644
+index 0000000..2251724
+--- /dev/null
++++ b/excalidraw-app/dopame/MyBoardsDialog.scss
+@@ -0,0 +1,89 @@
++.excalidraw {
++  .MyBoardsDialog {
++    &__tabs {
++      display: flex;
++      gap: 0.25rem;
++      margin-bottom: 1rem;
++      border-bottom: 1px solid var(--default-border-color);
++
++      button {
++        padding: 0.5rem 1rem;
++        border: none;
++        border-bottom: 2px solid transparent;
++        background: none;
++        color: var(--text-primary-color);
++        font-family: inherit;
++        font-size: 0.875rem;
++        cursor: pointer;
++
++        &.is-active {
++          border-bottom-color: var(--color-primary);
++          color: var(--color-primary);
++          font-weight: 600;
++        }
++      }
++    }
++
++    &__hint,
++    &__empty {
++      margin: 0 0 1rem;
++      color: var(--color-gray-60);
++      font-size: 0.875rem;
++    }
++
++    &__empty {
++      padding: 1.5rem 0;
++      text-align: center;
++    }
++
++    &__error {
++      margin: 0 0 1rem;
++      color: var(--color-danger);
++    }
++
++    &__save {
++      display: flex;
++      align-items: flex-end;
++      gap: 0.75rem;
++      margin-bottom: 1.25rem;
++
++      .ExcTextField {
++        flex: 1;
++      }
++    }
++
++    &__list {
++      margin: 0;
++      padding: 0;
++      list-style: none;
++      max-height: 22rem;
++      overflow-y: auto;
++
++      li {
++        display: flex;
++        align-items: center;
++        gap: 0.5rem;
++        padding: 0.625rem 0;
++        border-bottom: 1px solid var(--default-border-color);
++      }
++    }
++
++    &__item {
++      display: flex;
++      flex: 1;
++      flex-direction: column;
++      min-width: 0;
++
++      strong {
++        overflow: hidden;
++        text-overflow: ellipsis;
++        white-space: nowrap;
++      }
++
++      span {
++        color: var(--color-gray-60);
++        font-size: 0.75rem;
++      }
++    }
++  }
++}
+diff --git a/excalidraw-app/dopame/MyBoardsDialog.tsx b/excalidraw-app/dopame/MyBoardsDialog.tsx
+new file mode 100644
+index 0000000..f4d177b
+--- /dev/null
++++ b/excalidraw-app/dopame/MyBoardsDialog.tsx
+@@ -0,0 +1,322 @@
++// Dopame OS: "My boards" dialog, with the app's four added features in three tabs:
++// saved boards, recent rooms (join again, or delete what the app stores of one) and share
++// links (copy again, or withdraw). See ./features.ts.
++import { Dialog } from "@excalidraw/excalidraw/components/Dialog";
++import { FilledButton } from "@excalidraw/excalidraw/components/FilledButton";
++import { TextField } from "@excalidraw/excalidraw/components/TextField";
++import { openConfirmModal } from "@excalidraw/excalidraw/components/OverwriteConfirm/OverwriteConfirmState";
++import { t } from "@excalidraw/excalidraw/i18n";
++import { useCallback, useEffect, useState } from "react";
++
++import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
++
++import { atom, useAtom } from "../app-jotai";
++
++import {
++  deleteBoard,
++  deleteRoom,
++  listBoards,
++  listRecentRooms,
++  listShareLinks,
++  openBoard,
++  revokeShareLink,
++  saveBoard,
++} from "./features";
++
++import "./MyBoardsDialog.scss";
++
++import type { Board, RecentRoom, ShareLink } from "./features";
++
++export type MyBoardsTab = "boards" | "rooms" | "links";
++export const myBoardsDialogAtom = atom<MyBoardsTab | null>(null);
++
++const when = (time: number) =>
++  new Date(time).toLocaleString(undefined, {
++    dateStyle: "short",
++    timeStyle: "short",
++  });
++
++export const MyBoardsDialog = ({
++  excalidrawAPI,
++  isCollaborating,
++  onJoinLink,
++  onLeaveRoom,
++}: {
++  excalidrawAPI: ExcalidrawImperativeAPI;
++  isCollaborating: boolean;
++  onJoinLink: (link: string) => void;
++  onLeaveRoom: () => Promise<void>;
++}) => {
++  const [tab, setTab] = useAtom(myBoardsDialogAtom);
++  const [boards, setBoards] = useState<Board[]>([]);
++  const [rooms, setRooms] = useState<RecentRoom[]>([]);
++  const [links, setLinks] = useState<ShareLink[]>([]);
++  const [name, setName] = useState("");
++  const [error, setError] = useState("");
++  const [busy, setBusy] = useState(false);
++
++  const refresh = useCallback(async () => {
++    setRooms(listRecentRooms());
++    setLinks(listShareLinks());
++    try {
++      setBoards(await listBoards());
++    } catch (err: any) {
++      setError(err.message);
++    }
++  }, []);
++
++  useEffect(() => {
++    if (tab) {
++      setName(excalidrawAPI.getName());
++      setError("");
++      refresh();
++    }
++  }, [tab, refresh, excalidrawAPI]);
++
++  if (!tab) {
++    return null;
++  }
++
++  const close = () => setTab(null);
++
++  const run = async (work: () => Promise<unknown>) => {
++    setBusy(true);
++    setError("");
++    try {
++      await work();
++      await refresh();
++    } catch (err: any) {
++      setError(err.message);
++    } finally {
++      setBusy(false);
++    }
++  };
++
++  const confirm = (title: string, description: string, actionLabel: string) =>
++    openConfirmModal({ title, description, actionLabel, color: "danger" });
++
++  const activeRoomId = isCollaborating
++    ? window.location.hash.match(/^#room=([^,]+),/)?.[1]
++    : undefined;
++
++  return (
++    <Dialog
++      size="regular"
++      onCloseRequest={close}
++      title={t("dopame.title")}
++      className="MyBoardsDialog"
++    >
++      <div className="MyBoardsDialog__tabs" role="tablist">
++        {(["boards", "rooms", "links"] as const).map((key) => (
++          <button
++            key={key}
++            type="button"
++            role="tab"
++            aria-selected={tab === key}
++            className={tab === key ? "is-active" : ""}
++            onClick={() => setTab(key)}
++          >
++            {t(`dopame.tabs.${key}`)}
++          </button>
++        ))}
++      </div>
++
++      {error && (
++        <p className="MyBoardsDialog__error" role="alert">
++          {error}
++        </p>
++      )}
++
++      {tab === "boards" && (
++        <section aria-label={t("dopame.tabs.boards")}>
++          <p className="MyBoardsDialog__hint">{t("dopame.boards.hint")}</p>
++          <div className="MyBoardsDialog__save">
++            <TextField
++              label={t("dopame.boards.name")}
++              value={name}
++              onChange={setName}
++              onKeyDown={(event) => {
++                if (event.key === "Enter" && name.trim()) {
++                  run(() => saveBoard(excalidrawAPI, name));
++                }
++              }}
++              fullWidth
++            />
++            <FilledButton
++              size="large"
++              label={t("dopame.boards.save")}
++              onClick={() =>
++                name.trim() &&
++                !busy &&
++                run(() => saveBoard(excalidrawAPI, name))
++              }
++            />
++          </div>
++          {boards.length === 0 ? (
++            <p className="MyBoardsDialog__empty">{t("dopame.boards.empty")}</p>
++          ) : (
++            <ul className="MyBoardsDialog__list">
++              {boards.map((board) => (
++                <li key={board.id} aria-label={board.name}>
++                  <div className="MyBoardsDialog__item">
++                    <strong>{board.name}</strong>
++                    <span>
++                      {t("dopame.elements", { count: board.elements })} ·{" "}
++                      {when(board.updated)}
++                    </span>
++                  </div>
++                  <FilledButton
++                    variant="outlined"
++                    label={t("dopame.boards.open")}
++                    onClick={() =>
++                      run(async () => {
++                        if (
++                          excalidrawAPI.getSceneElements().length &&
++                          !(await confirm(
++                            t("dopame.boards.open"),
++                            t("dopame.boards.replace"),
++                            t("dopame.boards.open"),
++                          ))
++                        ) {
++                          return;
++                        }
++                        if (isCollaborating) {
++                          await onLeaveRoom();
++                        }
++                        await openBoard(excalidrawAPI, board.id);
++                        close();
++                      })
++                    }
++                  />
++                  <FilledButton
++                    variant="outlined"
++                    color="danger"
++                    label={t("dopame.delete")}
++                    onClick={() =>
++                      run(async () => {
++                        if (
++                          await confirm(
++                            t("dopame.delete"),
++                            t("dopame.boards.deleteAsk", { name: board.name }),
++                            t("dopame.delete"),
++                          )
++                        ) {
++                          await deleteBoard(board.id);
++                        }
++                      })
++                    }
++                  />
++                </li>
++              ))}
++            </ul>
++          )}
++        </section>
++      )}
++
++      {tab === "rooms" && (
++        <section aria-label={t("dopame.tabs.rooms")}>
++          <p className="MyBoardsDialog__hint">{t("dopame.rooms.hint")}</p>
++          {rooms.length === 0 ? (
++            <p className="MyBoardsDialog__empty">{t("dopame.rooms.empty")}</p>
++          ) : (
++            <ul className="MyBoardsDialog__list">
++              {rooms.map((room) => (
++                <li key={room.roomId} aria-label={room.roomId}>
++                  <div className="MyBoardsDialog__item">
++                    <strong>
++                      {t("dopame.rooms.room")} {room.roomId.slice(0, 6)}
++                      {room.roomId === activeRoomId &&
++                        ` · ${t("dopame.rooms.current")}`}
++                    </strong>
++                    <span>{when(room.joined)}</span>
++                  </div>
++                  <FilledButton
++                    variant="outlined"
++                    label={t("dopame.rooms.join")}
++                    onClick={() => {
++                      close();
++                      onJoinLink(room.link);
++                    }}
++                  />
++                  <FilledButton
++                    variant="outlined"
++                    color="danger"
++                    label={t("dopame.delete")}
++                    onClick={() =>
++                      run(async () => {
++                        if (
++                          await confirm(
++                            t("dopame.delete"),
++                            t("dopame.rooms.deleteAsk"),
++                            t("dopame.delete"),
++                          )
++                        ) {
++                          if (room.roomId === activeRoomId) {
++                            await onLeaveRoom();
++                          }
++                          await deleteRoom(room.roomId);
++                        }
++                      })
++                    }
++                  />
++                </li>
++              ))}
++            </ul>
++          )}
++        </section>
++      )}
++
++      {tab === "links" && (
++        <section aria-label={t("dopame.tabs.links")}>
++          <p className="MyBoardsDialog__hint">{t("dopame.links.hint")}</p>
++          {links.length === 0 ? (
++            <p className="MyBoardsDialog__empty">{t("dopame.links.empty")}</p>
++          ) : (
++            <ul className="MyBoardsDialog__list">
++              {links.map((link) => (
++                <li key={link.id} aria-label={link.id}>
++                  <div className="MyBoardsDialog__item">
++                    <strong>
++                      {t("dopame.elements", { count: link.elements })}
++                    </strong>
++                    <span>{when(link.created)}</span>
++                  </div>
++                  <FilledButton
++                    variant="outlined"
++                    label={t("dopame.links.copy")}
++                    onClick={() =>
++                      run(async () => {
++                        await navigator.clipboard.writeText(link.link);
++                        excalidrawAPI.setToast({
++                          message: t("toast.copyToClipboard"),
++                        });
++                      })
++                    }
++                  />
++                  <FilledButton
++                    variant="outlined"
++                    color="danger"
++                    label={t("dopame.links.revoke")}
++                    onClick={() =>
++                      run(async () => {
++                        if (
++                          await confirm(
++                            t("dopame.links.revoke"),
++                            t("dopame.links.revokeAsk"),
++                            t("dopame.links.revoke"),
++                          )
++                        ) {
++                          await revokeShareLink(link.id);
++                        }
++                      })
++                    }
++                  />
++                </li>
++              ))}
++            </ul>
++          )}
++        </section>
++      )}
++    </Dialog>
++  );
++};
+diff --git a/excalidraw-app/dopame/features.ts b/excalidraw-app/dopame/features.ts
+new file mode 100644
+index 0000000..43b9523
+--- /dev/null
++++ b/excalidraw-app/dopame/features.ts
+@@ -0,0 +1,179 @@
++// Dopame OS: four features the app adds, for a window that has no address bar and no
++// browser bookmarks or history:
++//   1. My boards: save the drawing under a name in the app's data folder, open it later;
++//   2. Recent rooms: the rooms this app joined, to join again with one click;
++//   3. Delete a room: remove its drawing and images from this computer's backend;
++//   4. My share links: the read-only links made here, to copy again or withdraw.
++// The dialog (MyBoardsDialog) and the agent's actions (window.excalidrawDopame) both use
++// these functions, so the two do exactly the same thing.
++import { CaptureUpdateAction } from "@excalidraw/excalidraw";
++import { loadFromBlob } from "@excalidraw/excalidraw/data/blob";
++import { serializeAsJSON } from "@excalidraw/excalidraw/data/json";
++
++import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
++
++export type Board = {
++  id: string;
++  name: string;
++  updated: number;
++  elements: number;
++};
++export type RecentRoom = { roomId: string; link: string; joined: number };
++export type ShareLink = {
++  id: string;
++  link: string;
++  created: number;
++  elements: number;
++};
++
++const ROOMS_KEY = "dopame-recent-rooms";
++const LINKS_KEY = "dopame-share-links";
++const MAX_ROOMS = 20;
++const MAX_LINKS = 50;
++
++const readList = <T>(key: string): T[] => {
++  try {
++    const list = JSON.parse(localStorage.getItem(key) || "[]");
++    return Array.isArray(list) ? list : [];
++  } catch {
++    return [];
++  }
++};
++
++const writeList = (key: string, list: unknown[]) => {
++  localStorage.setItem(key, JSON.stringify(list));
++  window.dispatchEvent(new Event("dopame-lists-changed"));
++};
++
++const check = async (response: Response) => {
++  if (!response.ok) {
++    throw new Error(`the app's backend answered ${response.status}`);
++  }
++  return response;
++};
++
++const newId = () => {
++  const bytes = window.crypto.getRandomValues(new Uint8Array(10));
++  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
++};
++
++// 1. My boards ----------------------------------------------------------------------
++
++export const listBoards = async (): Promise<Board[]> =>
++  (
++    await (
++      await check(await fetch("/api/boards", { cache: "no-store" }))
++    ).json()
++  ).boards;
++
++export const saveBoard = async (
++  api: ExcalidrawImperativeAPI,
++  name: string,
++): Promise<Board> => {
++  const title = name.trim();
++  if (!title) {
++    throw new Error("a board needs a name");
++  }
++  const elements = api.getSceneElements();
++  // Saving under a name that exists replaces that board.
++  const existing = (await listBoards()).find((board) => board.name === title);
++  const scene = serializeAsJSON(
++    elements,
++    api.getAppState(),
++    api.getFiles(),
++    "local",
++  );
++  const response = await fetch(`/api/boards/${existing?.id ?? newId()}`, {
++    method: "PUT",
++    headers: { "content-type": "application/json" },
++    body: JSON.stringify({ name: title, elements: elements.length, scene }),
++  });
++  return (await check(response)).json();
++};
++
++export const openBoard = async (api: ExcalidrawImperativeAPI, id: string) => {
++  const response = await fetch(`/api/boards/${encodeURIComponent(id)}`, {
++    cache: "no-store",
++  });
++  const board = await (await check(response)).json();
++  const loaded = await loadFromBlob(
++    new Blob([board.scene], { type: "application/json" }),
++    api.getAppState(),
++    api.getSceneElements(),
++  );
++  api.addFiles(Object.values(loaded.files || {}));
++  api.updateScene({
++    elements: loaded.elements,
++    appState: { ...loaded.appState, name: board.name },
++    captureUpdate: CaptureUpdateAction.IMMEDIATELY,
++  });
++  // Show the whole board, once the editor has the new elements (next frame).
++  await new Promise((resolve) => requestAnimationFrame(resolve));
++  const shown = api.getSceneElements();
++  if (shown.length) {
++    api.setViewport({ target: shown, fit: "scale-down", animation: false });
++  }
++  return board as Board;
++};
++
++export const deleteBoard = async (id: string) => {
++  await check(
++    await fetch(`/api/boards/${encodeURIComponent(id)}`, { method: "DELETE" }),
++  );
++};
++
++// 2. Recent rooms and 3. deleting a room --------------------------------------------
++
++export const listRecentRooms = () => readList<RecentRoom>(ROOMS_KEY);
++
++export const rememberRoom = (link: string) => {
++  const roomId = link.match(/#room=([a-zA-Z0-9_-]+),/)?.[1];
++  if (!roomId) {
++    return;
++  }
++  const rooms = listRecentRooms().filter((room) => room.roomId !== roomId);
++  rooms.unshift({ roomId, link, joined: Date.now() });
++  writeList(ROOMS_KEY, rooms.slice(0, MAX_ROOMS));
++};
++
++export const forgetRoom = (roomId: string) =>
++  writeList(
++    ROOMS_KEY,
++    listRecentRooms().filter((room) => room.roomId !== roomId),
++  );
++
++// Removes what the backend keeps of the room (its drawing and images). Windows still in
++// it keep their copy and would save it again, so the app leaves the room first.
++export const deleteRoom = async (roomId: string) => {
++  await check(
++    await fetch(`/api/scenes/${encodeURIComponent(roomId)}`, {
++      method: "DELETE",
++    }),
++  );
++  forgetRoom(roomId);
++};
++
++// 4. My share links -----------------------------------------------------------------
++
++export const listShareLinks = () => readList<ShareLink>(LINKS_KEY);
++
++export const rememberShareLink = (link: string, elements: number) => {
++  const id = link.match(/#json=([a-zA-Z0-9_-]+),/)?.[1];
++  if (!id) {
++    return;
++  }
++  const links = listShareLinks().filter((entry) => entry.id !== id);
++  links.unshift({ id, link, created: Date.now(), elements });
++  writeList(LINKS_KEY, links.slice(0, MAX_LINKS));
++};
++
++// Withdraws the link: its drawing and images are deleted, so it opens nothing anymore.
++export const revokeShareLink = async (id: string) => {
++  await check(
++    await fetch(`/api/v2/${encodeURIComponent(id)}`, { method: "DELETE" }),
++  );
++  writeList(
++    LINKS_KEY,
++    listShareLinks().filter((entry) => entry.id !== id),
++  );
++};
+diff --git a/packages/excalidraw/locales/en.json b/packages/excalidraw/locales/en.json
+index f11512d..e11cbf4 100644
+--- a/packages/excalidraw/locales/en.json
++++ b/packages/excalidraw/locales/en.json
+@@ -810,5 +810,40 @@
+     "label": "Link",
+     "button": "Open",
+     "invalid": "This is not an Excalidraw room link or shareable link."
++  },
++  "dopame": {
++    "menu": "My boards…",
++    "title": "My boards",
++    "delete": "Delete",
++    "elements": "{{count}} elements",
++    "tabs": {
++      "boards": "Boards",
++      "rooms": "Recent rooms",
++      "links": "Share links"
++    },
++    "boards": {
++      "hint": "Save the drawing under a name on this computer, and open it again later.",
++      "name": "Name",
++      "save": "Save",
++      "open": "Open",
++      "empty": "No saved boards yet.",
++      "replace": "Opening this board replaces what is on the canvas.",
++      "deleteAsk": "Delete the board \"{{name}}\"?"
++    },
++    "rooms": {
++      "hint": "The collaboration rooms this app joined. Join one again, or delete what this computer keeps of it.",
++      "room": "Room",
++      "current": "you are in it",
++      "join": "Join",
++      "empty": "No rooms yet. Start one with Live collaboration.",
++      "deleteAsk": "Delete the drawing and images this computer keeps of the room? Its link will then open an empty room."
++    },
++    "links": {
++      "hint": "The read-only links made here. Copy one again, or withdraw it so it opens nothing.",
++      "copy": "Copy",
++      "revoke": "Withdraw",
++      "empty": "No share links yet. Make one with Share, Export to Link.",
++      "revokeAsk": "Withdraw this link? Whoever has it can no longer open the drawing."
++    }
+   }
+ }
+diff --git a/packages/excalidraw/locales/zh-CN.json b/packages/excalidraw/locales/zh-CN.json
+index 6b7e591..cf8a35f 100644
+--- a/packages/excalidraw/locales/zh-CN.json
++++ b/packages/excalidraw/locales/zh-CN.json
+@@ -804,5 +804,40 @@
+     "label": "链接",
+     "button": "打开",
+     "invalid": "这不是 Excalidraw 的房间链接或分享链接。"
++  },
++  "dopame": {
++    "menu": "我的画板…",
++    "title": "我的画板",
++    "delete": "删除",
++    "elements": "{{count}} 个元素",
++    "tabs": {
++      "boards": "画板",
++      "rooms": "最近的房间",
++      "links": "分享链接"
++    },
++    "boards": {
++      "hint": "把画好的内容起个名字存在这台电脑上，以后再打开。",
++      "name": "名字",
++      "save": "保存",
++      "open": "打开",
++      "empty": "还没有保存的画板。",
++      "replace": "打开这个画板会替换画布上现在的内容。",
++      "deleteAsk": "删除画板“{{name}}”？"
++    },
++    "rooms": {
++      "hint": "这个应用进过的协作房间。可以再次进入，或删掉这台电脑存的房间内容。",
++      "room": "房间",
++      "current": "正在里面",
++      "join": "进入",
++      "empty": "还没有房间。用“实时协作”开一个。",
++      "deleteAsk": "删掉这台电脑存的房间画面和图片？之后用这个链接进去是空房间。"
++    },
++    "links": {
++      "hint": "在这里生成的只读链接。可以再复制，或撤回让它打不开。",
++      "copy": "复制",
++      "revoke": "撤回",
++      "empty": "还没有分享链接。用“分享”里的“导出链接”生成。",
++      "revokeAsk": "撤回这个链接？拿到链接的人再也打不开这幅画。"
++    }
+   }
+ }
+-- 
+2.55.0.windows.3
+

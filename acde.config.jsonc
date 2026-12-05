@@ -76,6 +76,75 @@
       "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
     },
     {
+      "name": "list_boards",
+      "description": "The boards saved on this computer (My boards): id, name, number of elements and when each was saved, newest first.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "annotations": { "readOnly": true }
+    },
+    {
+      "name": "save_board",
+      "description": "Save what is on the canvas as a board with this name; a board with the same name is replaced.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "name": { "type": "string", "minLength": 1, "maxLength": 100 } },
+        "required": ["name"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "open_board",
+      "description": "Open a saved board by its name (or id): it replaces what is on the canvas, and the window leaves its collaboration room first if it is in one.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "name": { "type": "string" }, "id": { "type": "string" } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "delete_board",
+      "description": "Delete a saved board by its name (or id).",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "name": { "type": "string" }, "id": { "type": "string" } },
+        "additionalProperties": false
+      },
+      "annotations": { "destructive": true }
+    },
+    {
+      "name": "list_recent_rooms",
+      "description": "The collaboration rooms this app joined (My boards > Recent rooms): room id, link and when it was joined, newest first.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "annotations": { "readOnly": true }
+    },
+    {
+      "name": "delete_room",
+      "description": "Delete what this computer stores of a recent room (its drawing and images) and forget it; the window leaves it first if it is in it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "roomId": { "type": "string" } },
+        "required": ["roomId"],
+        "additionalProperties": false
+      },
+      "annotations": { "destructive": true }
+    },
+    {
+      "name": "list_share_links",
+      "description": "The share links made in this app (My boards > Share links): id, link, number of elements and when each was made.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "annotations": { "readOnly": true }
+    },
+    {
+      "name": "revoke_share_link",
+      "description": "Withdraw a share link by its id: its drawing and images are deleted, so the link opens nothing anymore.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "id": { "type": "string" } },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "annotations": { "destructive": true }
+    },
+    {
       "name": "open_share_link",
       "description": "Open a share link made with create_share_link: its drawing replaces what is on the canvas.",
       "inputSchema": {
