@@ -1,0 +1,2 @@
+const a=[["Kalam",1e3,1063,-531,0,"hand-drawn"],["Patrick Hand",1e3,1042,-312,0,"hand-drawn"],["Pacifico",1e3,1303,-453,0,"hand-drawn"],["Open Sans",2048,2189,-600,0,"normal"],["Literata",1e3,1177,-308,0,"normal"],["Fira Mono",1e3,935,-265,0,"code"],["Bevan",2048,2366,-925,0,"heading"],["Zen Maru Gothic",1e3,1160,-288,0,"normal","Jpan"],["Gowun Dodum",1e3,1160,-288,0,"normal","Kore"]];export{a as default};
+//# sourceMappingURL=catalog-DR3FKAm5.js.map

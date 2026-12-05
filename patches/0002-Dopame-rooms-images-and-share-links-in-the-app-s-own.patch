@@ -1,0 +1,2764 @@
+From 5f03e6844cc2356a9800a177dd265fc876a0bb28 Mon Sep 17 00:00:00 2001
+From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 11:32:22 +0800
+Subject: [PATCH 2/5] Dopame: rooms, images and share links in the app's own
+ backend; no Firebase SDK, no PWA
+
+---
+ excalidraw-app/data/firebase.ts    |  226 ++---
+ excalidraw-app/data/firebaseSDK.ts |   15 -
+ excalidraw-app/index.tsx           |    3 +-
+ excalidraw-app/package.json        |    4 +-
+ excalidraw-app/vite-env.d.ts       |    2 -
+ excalidraw-app/vite.config.mts     |  208 +----
+ package.json                       |    1 -
+ pnpm-lock.yaml                     | 1307 +---------------------------
+ 8 files changed, 136 insertions(+), 1630 deletions(-)
+ delete mode 100644 excalidraw-app/data/firebaseSDK.ts
+
+diff --git a/excalidraw-app/data/firebase.ts b/excalidraw-app/data/firebase.ts
+index 0e98f5f..d082580 100644
+--- a/excalidraw-app/data/firebase.ts
++++ b/excalidraw-app/data/firebase.ts
+@@ -1,3 +1,14 @@
++// Dopame OS: the app's own backend (src/server.js of the Dopame app) stores what
++// excalidraw.com keeps in Firebase: the scene of each collaboration room (Firestore
++// `scenes/<roomId>`) and the image files of rooms and share links (Storage
++// `files/rooms/<roomId>/<fileId>`, `files/shareLinks/<id>/<fileId>`). The page talks to it
++// over plain HTTP on its own origin:
++//   GET  /api/scenes/<roomId>          -> { rev, scene: { sceneVersion, iv, ciphertext } }
++//   PUT  /api/scenes/<roomId>?rev=<n>  -> 409 with the stored one when it changed meanwhile
++//   GET / PUT /api/files/<kind>/<owner>/<fileId>
++// The exported names stay those of upstream's data/firebase.ts so the rest of the app is
++// unchanged. As before, everything is encrypted here with the room's or the link's key,
++// which never leaves the page; the backend only sees opaque bytes.
+ import { reconcileElements } from "@excalidraw/excalidraw";
+ import { MIME_TYPES, toBrandedType } from "@excalidraw/common";
+ import { decompressData } from "@excalidraw/excalidraw/data/encode";
+@@ -21,72 +32,74 @@ import type {
+   DataURL,
+ } from "@excalidraw/excalidraw/types";
+ 
+-import { FILE_CACHE_MAX_AGE_SEC } from "../app_constants";
+-
+ import { getSyncableElements } from "./syncable";
+ 
+ import type Portal from "../collab/Portal";
+ import type { Socket } from "socket.io-client";
+-import type { Bytes } from "firebase/firestore";
+-import type { UploadMetadata } from "firebase/storage";
+ import type { SyncableExcalidrawElement } from "./syncable";
+ 
+ // private
+ // -----------------------------------------------------------------------------
+ 
+-let FIREBASE_CONFIG: Record<string, any>;
+-try {
+-  FIREBASE_CONFIG = JSON.parse(import.meta.env.VITE_APP_FIREBASE_CONFIG);
+-} catch (error: any) {
+-  console.warn(
+-    `Error JSON parsing firebase config. Supplied value: ${
+-      import.meta.env.VITE_APP_FIREBASE_CONFIG
+-    }`,
+-  );
+-  FIREBASE_CONFIG = {};
+-}
++type StoredScene = {
++  sceneVersion: number;
++  iv: string; // base64
++  ciphertext: string; // base64
++};
+ 
+-const lazy = <T>(load: () => Promise<T>) => {
+-  let promise: Promise<T> | null = null;
+-  return () =>
+-    (promise ??= load().catch((error) => {
+-      promise = null;
+-      throw error;
+-    }));
++type StoredRoom = { rev: number; scene: StoredScene };
++
++const toBase64 = (bytes: Uint8Array) => {
++  let binary = "";
++  const step = 0x8000;
++  for (let i = 0; i < bytes.length; i += step) {
++    binary += String.fromCharCode(...bytes.subarray(i, i + step));
++  }
++  return btoa(binary);
++};
++
++const fromBase64 = (text: string) => {
++  const binary = atob(text);
++  const bytes = new Uint8Array(binary.length);
++  for (let i = 0; i < binary.length; i++) {
++    bytes[i] = binary.charCodeAt(i);
++  }
++  return bytes;
+ };
+ 
+-const _initializeFirebase = lazy(async () => {
+-  const sdk = await import("./firebaseSDK");
+-  return { sdk, app: sdk.initializeApp(FIREBASE_CONFIG) };
+-});
++// "files/rooms/<id>" or "/files/shareLinks/<id>" -> "/api/files/rooms/<id>"
++const filesPath = (prefix: string) =>
++  `/api/${prefix.replace(/^\/+/, "").replace(/\/+$/, "")}`;
+ 
+-const _loadFirestore = lazy(async () => {
+-  const { sdk, app } = await _initializeFirebase();
+-  const { getFirestore, doc, getDoc, runTransaction, Bytes } = sdk;
+-  return { firestore: getFirestore(app), doc, getDoc, runTransaction, Bytes };
+-});
++const sceneUrl = (roomId: string) =>
++  `/api/scenes/${encodeURIComponent(roomId)}`;
+ 
+-const _loadStorage = lazy(async () => {
+-  const { sdk, app } = await _initializeFirebase();
+-  const { getStorage, ref, uploadBytes } = sdk;
+-  return { storage: getStorage(app), ref, uploadBytes };
+-});
++const readRoom = async (roomId: string): Promise<StoredRoom | null> => {
++  const response = await fetch(sceneUrl(roomId), { cache: "no-store" });
++  if (response.status === 404) {
++    return null;
++  }
++  if (!response.ok) {
++    throw new Error(`loading the room failed (${response.status})`);
++  }
++  return response.json();
++};
+ 
+ // -----------------------------------------------------------------------------
+ 
+ export const uploadBytesToFirebase = async (
+   path: string,
+   data: Blob | Uint8Array,
+-  metadata?: UploadMetadata,
++  // Firebase's upload metadata (cache headers); the backend has no use for it
++  _metadata?: unknown,
+ ) => {
+-  const { storage, ref, uploadBytes } = await _loadStorage();
+-  return uploadBytes(ref(storage, path), data, metadata);
+-};
+-
+-type FirebaseStoredScene = {
+-  sceneVersion: number;
+-  iv: Bytes;
+-  ciphertext: Bytes;
++  const response = await fetch(`/api/${path.replace(/^\/+/, "")}`, {
++    method: "PUT",
++    body: data as BodyInit,
++  });
++  if (!response.ok) {
++    throw new Error(`upload failed (${response.status})`);
++  }
+ };
+ 
+ const encryptElements = async (
+@@ -101,11 +114,11 @@ const encryptElements = async (
+ };
+ 
+ const decryptElements = async (
+-  data: FirebaseStoredScene,
++  data: StoredScene,
+   roomKey: string,
+ ): Promise<readonly ExcalidrawElement[]> => {
+-  const ciphertext = data.ciphertext.toUint8Array() as Uint8Array<ArrayBuffer>;
+-  const iv = data.iv.toUint8Array() as Uint8Array<ArrayBuffer>;
++  const ciphertext = fromBase64(data.ciphertext) as Uint8Array<ArrayBuffer>;
++  const iv = fromBase64(data.iv) as Uint8Array<ArrayBuffer>;
+ 
+   const decrypted = await decryptData(iv, ciphertext, roomKey);
+   const decodedData = new TextDecoder("utf-8").decode(
+@@ -148,23 +161,22 @@ export const saveFilesToFirebase = async ({
+   prefix: string;
+   files: { id: FileId; buffer: Uint8Array }[];
+ }) => {
+-  // failing to load the SDK must fail the whole save rather than be reported
+-  // per file as `erroredFiles` (which share links ignore, and collab never
+-  // retries)
+-  const { storage, ref, uploadBytes } = await _loadStorage();
+-
+   const erroredFiles: FileId[] = [];
+   const savedFiles: FileId[] = [];
+ 
+   await Promise.all(
+     files.map(async ({ id, buffer }) => {
+       try {
+-        const storageRef = ref(storage, `${prefix}/${id}`);
+-        await uploadBytes(storageRef, buffer, {
+-          cacheControl: `public, max-age=${FILE_CACHE_MAX_AGE_SEC}`,
+-        });
++        const response = await fetch(
++          `${filesPath(prefix)}/${encodeURIComponent(id)}`,
++          { method: "PUT", body: buffer as BodyInit },
++        );
++        if (!response.ok) {
++          throw new Error(`saving ${id} failed (${response.status})`);
++        }
+         savedFiles.push(id);
+       } catch (error: any) {
++        console.error(error);
+         erroredFiles.push(id);
+       }
+     }),
+@@ -173,18 +185,17 @@ export const saveFilesToFirebase = async ({
+   return { savedFiles, erroredFiles };
+ };
+ 
+-const createFirebaseSceneDocument = async (
++const createSceneDocument = async (
+   elements: readonly SyncableExcalidrawElement[],
+   roomKey: string,
+-) => {
++): Promise<StoredScene> => {
+   const sceneVersion = getSceneVersion(elements);
+   const { ciphertext, iv } = await encryptElements(roomKey, elements);
+-  const { Bytes } = await _loadFirestore();
+   return {
+     sceneVersion,
+-    ciphertext: Bytes.fromUint8Array(new Uint8Array(ciphertext)),
+-    iv: Bytes.fromUint8Array(iv),
+-  } as FirebaseStoredScene;
++    ciphertext: toBase64(new Uint8Array(ciphertext)),
++    iv: toBase64(iv),
++  };
+ };
+ 
+ export const saveToFirebase = async (
+@@ -203,42 +214,47 @@ export const saveToFirebase = async (
+     return null;
+   }
+ 
+-  const { firestore, doc, runTransaction } = await _loadFirestore();
+-  const docRef = doc(firestore, "scenes", roomId);
+-
+-  const storedScene = await runTransaction(firestore, async (transaction) => {
+-    const snapshot = await transaction.get(docRef);
+-
+-    if (!snapshot.exists()) {
+-      const storedScene = await createFirebaseSceneDocument(elements, roomKey);
+-
+-      transaction.set(docRef, storedScene);
+-
+-      return storedScene;
++  // Like upstream's Firestore transaction: merge with what is stored and write, and when
++  // another window wrote in between (409), merge with that and try again.
++  let stored = await readRoom(roomId);
++  let storedScene: StoredScene | null = null;
++  for (let attempt = 0; attempt < 5 && !storedScene; attempt++) {
++    let next: StoredScene;
++    if (!stored) {
++      next = await createSceneDocument(elements, roomKey);
++    } else {
++      const prevStoredElements = getSyncableElements(
++        restoreElements(await decryptElements(stored.scene, roomKey), null),
++      );
++      const reconciledElements = getSyncableElements(
++        reconcileElements(
++          elements,
++          prevStoredElements as OrderedExcalidrawElement[] as RemoteExcalidrawElement[],
++          appState,
++        ),
++      );
++      next = await createSceneDocument(reconciledElements, roomKey);
+     }
+-
+-    const prevStoredScene = snapshot.data() as FirebaseStoredScene;
+-    const prevStoredElements = getSyncableElements(
+-      restoreElements(await decryptElements(prevStoredScene, roomKey), null),
+-    );
+-    const reconciledElements = getSyncableElements(
+-      reconcileElements(
+-        elements,
+-        prevStoredElements as OrderedExcalidrawElement[] as RemoteExcalidrawElement[],
+-        appState,
+-      ),
++    const response = await fetch(
++      `${sceneUrl(roomId)}?rev=${stored?.rev ?? 0}`,
++      {
++        method: "PUT",
++        headers: { "content-type": "application/json" },
++        body: JSON.stringify(next),
++      },
+     );
+-
+-    const storedScene = await createFirebaseSceneDocument(
+-      reconciledElements,
+-      roomKey,
+-    );
+-
+-    transaction.update(docRef, storedScene);
+-
+-    // Return the stored elements as the in memory `reconciledElements` could have mutated in the meantime
+-    return storedScene;
+-  });
++    if (response.status === 409) {
++      stored = await response.json();
++      continue;
++    }
++    if (!response.ok) {
++      throw new Error(`saving the room failed (${response.status})`);
++    }
++    storedScene = next;
++  }
++  if (!storedScene) {
++    throw new Error("saving the room failed: it kept changing");
++  }
+ 
+   const storedElements = getSyncableElements(
+     restoreElements(await decryptElements(storedScene, roomKey), null),
+@@ -254,15 +270,12 @@ export const loadFromFirebase = async (
+   roomKey: string,
+   socket: Socket | null,
+ ): Promise<readonly SyncableExcalidrawElement[] | null> => {
+-  const { firestore, doc, getDoc } = await _loadFirestore();
+-  const docRef = doc(firestore, "scenes", roomId);
+-  const docSnap = await getDoc(docRef);
+-  if (!docSnap.exists()) {
++  const stored = await readRoom(roomId);
++  if (!stored) {
+     return null;
+   }
+-  const storedScene = docSnap.data() as FirebaseStoredScene;
+   const elements = getSyncableElements(
+-    restoreElements(await decryptElements(storedScene, roomKey), null, {
++    restoreElements(await decryptElements(stored.scene, roomKey), null, {
+       deleteInvisibleElements: true,
+     }),
+   );
+@@ -285,10 +298,9 @@ export const loadFilesFromFirebase = async (
+   await Promise.all(
+     [...new Set(filesIds)].map(async (id) => {
+       try {
+-        const url = `https://firebasestorage.googleapis.com/v0/b/${
+-          FIREBASE_CONFIG.storageBucket
+-        }/o/${encodeURIComponent(prefix.replace(/^\//, ""))}%2F${id}`;
+-        const response = await fetch(`${url}?alt=media`);
++        const response = await fetch(
++          `${filesPath(prefix)}/${encodeURIComponent(id)}`,
++        );
+         if (response.status < 400) {
+           const arrayBuffer = await response.arrayBuffer();
+ 
+diff --git a/excalidraw-app/data/firebaseSDK.ts b/excalidraw-app/data/firebaseSDK.ts
+deleted file mode 100644
+index 589625e..0000000
+--- a/excalidraw-app/data/firebaseSDK.ts
++++ /dev/null
+@@ -1,15 +0,0 @@
+-// Firebase SDK subset used by the app. Loaded lazily from `./firebase.ts`
+-// via `import("./firebaseSDK")` so it's not part of the main bundle.
+-//
+-// Static re-exports (rather than destructuring `await import("firebase/*")`)
+-// keep the SDK tree-shakeable — Vite wraps dynamic imports in a preload
+-// helper, which prevents Rollup from tree-shaking destructured imports.
+-export { initializeApp } from "firebase/app";
+-export {
+-  getFirestore,
+-  doc,
+-  getDoc,
+-  runTransaction,
+-  Bytes,
+-} from "firebase/firestore";
+-export { getStorage, ref, uploadBytes } from "firebase/storage";
+diff --git a/excalidraw-app/index.tsx b/excalidraw-app/index.tsx
+index b7db2ca..40614d0 100644
+--- a/excalidraw-app/index.tsx
++++ b/excalidraw-app/index.tsx
+@@ -1,6 +1,5 @@
+ import { StrictMode } from "react";
+ import { createRoot } from "react-dom/client";
+-import { registerSW } from "virtual:pwa-register";
+ 
+ import "../excalidraw-app/sentry";
+ 
+@@ -12,7 +11,7 @@ performance.mark("excalidraw:app-start");
+ window.__EXCALIDRAW_SHA__ = import.meta.env.VITE_APP_GIT_SHA;
+ const rootElement = document.getElementById("root")!;
+ const root = createRoot(rootElement);
+-registerSW();
++// Dopame OS: no service worker (the app is installed, nothing to cache for offline use).
+ root.render(
+   <StrictMode>
+     <ExcalidrawApp />
+diff --git a/excalidraw-app/package.json b/excalidraw-app/package.json
+index 6c18387..41f3186 100644
+--- a/excalidraw-app/package.json
++++ b/excalidraw-app/package.json
+@@ -36,7 +36,6 @@
+     "@sentry/browser": "9.0.1",
+     "callsites": "4.2.0",
+     "clsx": "1.1.1",
+-    "firebase": "11.3.1",
+     "i18next-browser-languagedetector": "6.1.4",
+     "idb-keyval": "6.0.3",
+     "jotai": "2.11.0",
+@@ -62,7 +61,6 @@
+   "devDependencies": {
+     "cross-env": "7.0.3",
+     "vite": "5.4.21",
+-    "vite-plugin-sitemap": "0.7.1",
+-    "workbox-window": "7.3.0"
++    "vite-plugin-sitemap": "0.7.1"
+   }
+ }
+diff --git a/excalidraw-app/vite-env.d.ts b/excalidraw-app/vite-env.d.ts
+index ade60e8..71c711e 100644
+--- a/excalidraw-app/vite-env.d.ts
++++ b/excalidraw-app/vite-env.d.ts
+@@ -1,5 +1,3 @@
+-/// <reference types="vite-plugin-pwa/vanillajs" />
+-/// <reference types="vite-plugin-pwa/info" />
+ /// <reference types="vite-plugin-svgr/client" />
+ interface ImportMetaEnv {
+   // The port to run the dev server
+diff --git a/excalidraw-app/vite.config.mts b/excalidraw-app/vite.config.mts
+index 6e3121c..b551a36 100644
+--- a/excalidraw-app/vite.config.mts
++++ b/excalidraw-app/vite.config.mts
+@@ -3,7 +3,6 @@ import { defineConfig, loadEnv } from "vite";
+ import react from "@vitejs/plugin-react";
+ import svgrPlugin from "vite-plugin-svgr";
+ import { ViteEjsPlugin } from "vite-plugin-ejs";
+-import { VitePWA } from "vite-plugin-pwa";
+ import checker from "vite-plugin-checker";
+ import { createHtmlPlugin } from "vite-plugin-html";
+ import Sitemap from "vite-plugin-sitemap";
+@@ -243,212 +242,7 @@ export default defineConfig(({ mode }) => {
+       }),
+       svgrPlugin(),
+       ViteEjsPlugin(),
+-      VitePWA({
+-        registerType: "autoUpdate",
+-        devOptions: {
+-          /* set this flag to true to enable in Development mode */
+-          enabled: envVars.VITE_APP_ENABLE_PWA === "true",
+-        },
+-
+-        workbox: {
+-          // Serve the cached app shell only for the paths the app lives on
+-          // (matched against pathname + search). Anything else goes to the
+-          // network, so that unknown paths get the server's 404.
+-          // To add a path, add it to APP_ROUTES.
+-          navigateFallbackAllowlist: [
+-            /^\/(\?|$)/,
+-            ...Object.values(APP_ROUTES).map(
+-              (route) => new RegExp(`^${route}(\\?|$)`),
+-            ),
+-          ],
+-          // don't precache fonts, locales and separate chunks
+-          globIgnores: [
+-            "404.html",
+-            "fonts.css",
+-            "**/locales/**",
+-            "service-worker.js",
+-            "**/*.chunk-*.js",
+-            // CodeMirrorEditor can't be assigned a `.chunk` name via
+-            // manualChunks because Rollup would hoist shared deps (React)
+-            // via a static import from the main bundle, defeating lazy
+-            // loading. So we exclude it by name instead.
+-            "**/CodeMirrorEditor-*.js",
+-            // lazy-loaded Firebase SDK, only needed for collab/sharing, which
+-            // require network anyway
+-            "**/firebaseSDK-*.js",
+-          ],
+-          // mermaid chunks are excluded here rather than via `globIgnores`
+-          // as their file names are arbitrary
+-          manifestTransforms: [
+-            (entries) => ({
+-              manifest: entries.filter(
+-                (entry) => !mermaidChunkFileNames.has(entry.url),
+-              ),
+-              warnings: [],
+-            }),
+-          ],
+-          runtimeCaching: [
+-            {
+-              urlPattern: new RegExp(".+.woff2"),
+-              handler: "CacheFirst",
+-              options: {
+-                cacheName: "fonts",
+-                expiration: {
+-                  maxEntries: 1000,
+-                  maxAgeSeconds: 60 * 60 * 24 * 90, // 90 days
+-                },
+-                cacheableResponse: {
+-                  // 0 to cache "opaque" responses from cross-origin requests (i.e. CDN)
+-                  statuses: [0, 200],
+-                },
+-              },
+-            },
+-            {
+-              urlPattern: new RegExp("fonts.css"),
+-              handler: "StaleWhileRevalidate",
+-              options: {
+-                cacheName: "fonts",
+-                expiration: {
+-                  maxEntries: 50,
+-                },
+-              },
+-            },
+-            {
+-              // A Google font's stylesheet, which lists the font's files:
+-              // what resolving a `google:` font asks for first (the files
+-              // themselves fall under the `.woff2` rule above). Without it
+-              // such a font resolves offline only for as long as the
+-              // browser's HTTP cache happens to hold the stylesheet, a day
+-              // by Google's headers. Served from the cache and refreshed in
+-              // the background - the files stay at the urls an older
+-              // stylesheet lists.
+-              urlPattern: new RegExp(
+-                "^https://fonts\\.googleapis\\.com/css2\\?",
+-              ),
+-              handler: "StaleWhileRevalidate",
+-              options: {
+-                cacheName: "google-fonts-stylesheets",
+-                expiration: {
+-                  maxEntries: 100,
+-                  maxAgeSeconds: 60 * 60 * 24 * 90, // <== 90 days
+-                },
+-                cacheableResponse: {
+-                  // a CORS response - never an opaque one, which could be
+-                  // an error page
+-                  statuses: [200],
+-                },
+-              },
+-            },
+-            {
+-              urlPattern: new RegExp("locales/[^/]+.js"),
+-              handler: "CacheFirst",
+-              options: {
+-                cacheName: "locales",
+-                expiration: {
+-                  maxEntries: 50,
+-                  maxAgeSeconds: 60 * 60 * 24 * 30, // <== 30 days
+-                },
+-              },
+-            },
+-            {
+-              urlPattern: new RegExp("(.chunk-.+|CodeMirrorEditor-.+)\\.js"),
+-              handler: "CacheFirst",
+-              options: {
+-                cacheName: "chunk",
+-                expiration: {
+-                  maxEntries: 50,
+-                  maxAgeSeconds: 60 * 60 * 24 * 90, // <== 90 days
+-                },
+-              },
+-            },
+-            {
+-              urlPattern: new RegExp("/assets/[^/]+\\.js$"),
+-              handler: "CacheFirst",
+-              options: {
+-                cacheName: "lazy-chunks",
+-                expiration: {
+-                  maxEntries: 200,
+-                  maxAgeSeconds: 60 * 60 * 24 * 90, // <== 90 days
+-                },
+-              },
+-            },
+-          ],
+-          maximumFileSizeToCacheInBytes: 2.3 * 1024 ** 2, // 2.3MB
+-        },
+-        manifest: {
+-          short_name: "Excalidraw",
+-          name: "Excalidraw",
+-          description:
+-            "Excalidraw is a whiteboard tool that lets you easily sketch diagrams that have a hand-drawn feel to them.",
+-          icons: [
+-            {
+-              src: "android-chrome-192x192.png",
+-              sizes: "192x192",
+-              type: "image/png",
+-            },
+-            {
+-              src: "apple-touch-icon.png",
+-              type: "image/png",
+-              sizes: "180x180",
+-            },
+-            {
+-              src: "favicon-32x32.png",
+-              sizes: "32x32",
+-              type: "image/png",
+-            },
+-            {
+-              src: "favicon-16x16.png",
+-              sizes: "16x16",
+-              type: "image/png",
+-            },
+-          ],
+-          start_url: "/",
+-          id: "excalidraw",
+-          display: "standalone",
+-          theme_color: "#121212",
+-          background_color: "#ffffff",
+-          file_handlers: [
+-            {
+-              action: "/",
+-              accept: {
+-                "application/vnd.excalidraw+json": [".excalidraw"],
+-              },
+-            },
+-          ],
+-          screenshots: [
+-            {
+-              src: "/screenshots/virtual-whiteboard.png",
+-              type: "image/png",
+-              sizes: "462x945",
+-            },
+-            {
+-              src: "/screenshots/wireframe.png",
+-              type: "image/png",
+-              sizes: "462x945",
+-            },
+-            {
+-              src: "/screenshots/illustration.png",
+-              type: "image/png",
+-              sizes: "462x945",
+-            },
+-            {
+-              src: "/screenshots/shapes.png",
+-              type: "image/png",
+-              sizes: "462x945",
+-            },
+-            {
+-              src: "/screenshots/collaboration.png",
+-              type: "image/png",
+-              sizes: "462x945",
+-            },
+-            {
+-              src: "/screenshots/export.png",
+-              type: "image/png",
+-              sizes: "462x945",
+-            },
+-          ],
+-        },
+-      }),
++      // Dopame OS: no PWA (service worker, manifest); the app is installed.
+       createHtmlPlugin({
+         minify: true,
+       }),
+diff --git a/package.json b/package.json
+index 36ab1d6..af05dae 100644
+--- a/package.json
++++ b/package.json
+@@ -46,7 +46,6 @@
+     "vite": "5.4.21",
+     "vite-plugin-checker": "0.7.2",
+     "vite-plugin-ejs": "1.7.0",
+-    "vite-plugin-pwa": "0.21.1",
+     "vite-plugin-svgr": "4.2.0",
+     "vitest": "3.0.6",
+     "vitest-canvas-mock": "0.3.3",
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index e8f525a..75eb678 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -140,12 +140,9 @@ importers:
+       vite-plugin-ejs:
+         specifier: 1.7.0
+         version: 1.7.0(vite@5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0))
+-      vite-plugin-pwa:
+-        specifier: 0.21.1
+-        version: 0.21.1(supports-color@9.4.0)(vite@5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0))(workbox-build@7.3.0(supports-color@9.4.0))(workbox-window@7.3.0)
+       vite-plugin-svgr:
+         specifier: 4.2.0
+-        version: 4.2.0(rollup@2.79.2)(supports-color@9.4.0)(typescript@5.9.3)(vite@5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0))
++        version: 4.2.0(rollup@4.34.9)(supports-color@9.4.0)(typescript@5.9.3)(vite@5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0))
+       vitest:
+         specifier: 3.0.6
+         version: 3.0.6(@types/node@22.13.10)(@vitest/ui@2.0.5)(jsdom@22.1.0(supports-color@9.4.0))(sass@1.85.1)(supports-color@9.4.0)(terser@5.39.0)
+@@ -244,9 +241,6 @@ importers:
+       clsx:
+         specifier: 1.1.1
+         version: 1.1.1
+-      firebase:
+-        specifier: 11.3.1
+-        version: 11.3.1
+       i18next-browser-languagedetector:
+         specifier: 6.1.4
+         version: 6.1.4
+@@ -287,9 +281,6 @@ importers:
+       vite-plugin-sitemap:
+         specifier: 0.7.1
+         version: 0.7.1
+-      workbox-window:
+-        specifier: 7.3.0
+-        version: 7.3.0
+ 
+   packages/common:
+     dependencies:
+@@ -394,6 +385,9 @@ importers:
+       '@lezer/highlight':
+         specifier: ^1.0.0
+         version: 1.2.3
++      '@noble/ciphers':
++        specifier: ^1.3.0
++        version: 1.3.0
+       browser-fs-access:
+         specifier: 0.38.0
+         version: 0.38.0
+@@ -624,12 +618,6 @@ packages:
+     resolution: {integrity: sha512-30iZtAPgz+LTIYoeivqYo853f02jBYSd5uGnGpkFV0M3xOt9aN73erkgYAmZU43x4VfqcnLxW9Kpg3R5LC4YYw==}
+     engines: {node: '>=6.0.0'}
+ 
+-  '@apideck/better-ajv-errors@0.3.6':
+-    resolution: {integrity: sha512-P+ZygBLZtkp0qqOAJJVX4oX/sFo5JR3eBWwwuqHHhK0GIgQOKWrAfiAaWX0aArHkRWHMuggFEgAZNxVPwPZYaA==}
+-    engines: {node: '>=10'}
+-    peerDependencies:
+-      ajv: '>=8'
+-
+   '@babel/code-frame@7.12.11':
+     resolution: {integrity: sha512-Zt1yodBx1UcyiePMSkWnU4hPqhwq7hGi2nFL1LeA3EUl+q2LQx16MISgJ0+z7dnmgvP9QtIleuETGOiOH1RcIw==}
+ 
+@@ -1620,216 +1608,6 @@ packages:
+     resolution: {integrity: sha512-nULYsQxkWHnbmHvcs+efMkJ4/9TtvNyFeLyHdeGxW0zHs6P+jYVqcRff9A6Vq9w9JXeDRnRh2VKvTtS19GW2qA==}
+     engines: {node: '>=10'}
+ 
+-  '@firebase/analytics-compat@0.2.17':
+-    resolution: {integrity: sha512-SJNVOeTvzdqZQvXFzj7yAirXnYcLDxh57wBFROfeowq/kRN1AqOw1tG6U4OiFOEhqi7s3xLze/LMkZatk2IEww==}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/analytics-types@0.8.3':
+-    resolution: {integrity: sha512-VrIp/d8iq2g501qO46uGz3hjbDb8xzYMrbu8Tp0ovzIzrvJZ2fvmj649gTjge/b7cCCcjT0H37g1gVtlNhnkbg==}
+-
+-  '@firebase/analytics@0.10.11':
+-    resolution: {integrity: sha512-zwuPiRE0+hgcS95JZbJ6DFQN4xYFO8IyGxpeePTV51YJMwCf3lkBa6FnZ/iXIqDKcBPMgMuuEZozI0BJWaLEYg==}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/app-check-compat@0.3.18':
+-    resolution: {integrity: sha512-qjozwnwYmAIdrsVGrJk+hnF1WBois54IhZR6gO0wtZQoTvWL/GtiA2F31TIgAhF0ayUiZhztOv1RfC7YyrZGDQ==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/app-check-interop-types@0.3.3':
+-    resolution: {integrity: sha512-gAlxfPLT2j8bTI/qfe3ahl2I2YcBQ8cFIBdhAQA4I2f3TndcO+22YizyGYuttLHPQEpWkhmpFW60VCFEPg4g5A==}
+-
+-  '@firebase/app-check-types@0.5.3':
+-    resolution: {integrity: sha512-hyl5rKSj0QmwPdsAxrI5x1otDlByQ7bvNvVt8G/XPO2CSwE++rmSVf3VEhaeOR4J8ZFaF0Z0NDSmLejPweZ3ng==}
+-
+-  '@firebase/app-check@0.8.11':
+-    resolution: {integrity: sha512-42zIfRI08/7bQqczAy7sY2JqZYEv3a1eNa4fLFdtJ54vNevbBIRSEA3fZgRqWFNHalh5ohsBXdrYgFqaRIuCcQ==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/app-compat@0.2.50':
+-    resolution: {integrity: sha512-7yD362icKgjoNvFxwth420TNZgqCfuTJ28yQCdpyjC2fXyaZHhAbxVKnHEXGTAaUKSHWxsIy46lBKGi/x/Mflw==}
+-    engines: {node: '>=18.0.0'}
+-
+-  '@firebase/app-types@0.9.3':
+-    resolution: {integrity: sha512-kRVpIl4vVGJ4baogMDINbyrIOtOxqhkZQg4jTq3l8Lw6WSk0xfpEYzezFu+Kl4ve4fbPl79dvwRtaFqAC/ucCw==}
+-
+-  '@firebase/app@0.11.1':
+-    resolution: {integrity: sha512-Vz4DrNLPfDx3RwQf+4klXtu7OUYDO6xz2hlRyFawWskS7YqdtNzkDDxrqH20KDfjCF1lib46/NgchIj1+8h4wQ==}
+-    engines: {node: '>=18.0.0'}
+-
+-  '@firebase/auth-compat@0.5.18':
+-    resolution: {integrity: sha512-dFBev8AMNb2AgIt9afwf/Ku4/0Wq9R9OFSeBB/xjyJt+RfQ9PnNWqU2oFphews23byLg6jle8twRA7iOYfRGRw==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/auth-interop-types@0.2.4':
+-    resolution: {integrity: sha512-JPgcXKCuO+CWqGDnigBtvo09HeBs5u/Ktc2GaFj2m01hLarbxthLNm7Fk8iOP1aqAtXV+fnnGj7U28xmk7IwVA==}
+-
+-  '@firebase/auth-types@0.13.0':
+-    resolution: {integrity: sha512-S/PuIjni0AQRLF+l9ck0YpsMOdE8GO2KU6ubmBB7P+7TJUCQDa3R1dlgYm9UzGbbePMZsp0xzB93f2b/CgxMOg==}
+-    peerDependencies:
+-      '@firebase/app-types': 0.x
+-      '@firebase/util': 1.x
+-
+-  '@firebase/auth@1.9.0':
+-    resolution: {integrity: sha512-Xz2mbEYauF689qXG/4HppS2+/yGo9R7B6eNUBh3H2+XpAZTGdx8d8TFsW/BMTAK9Q95NB0pb1Bbvfx0lwofq8Q==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-      '@react-native-async-storage/async-storage': ^1.18.1
+-    peerDependenciesMeta:
+-      '@react-native-async-storage/async-storage':
+-        optional: true
+-
+-  '@firebase/component@0.6.12':
+-    resolution: {integrity: sha512-YnxqjtohLbnb7raXt2YuA44cC1wA9GiehM/cmxrsoxKlFxBLy2V0OkRSj9gpngAE0UoJ421Wlav9ycO7lTPAUw==}
+-    engines: {node: '>=18.0.0'}
+-
+-  '@firebase/data-connect@0.3.0':
+-    resolution: {integrity: sha512-inbLq0JyQD/d02Al3Lso0Hc8z1BVpB3dYSMFcQkeKhYyjn5bspLczLdasPbCOEUp8MOkLblLZhJuRs7Q/spFnw==}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/database-compat@2.0.3':
+-    resolution: {integrity: sha512-uHGQrSUeJvsDfA+IyHW5O4vdRPsCksEzv4T4Jins+bmQgYy20ZESU4x01xrQCn/nzqKHuQMEW99CoCO7D+5NiQ==}
+-    engines: {node: '>=18.0.0'}
+-
+-  '@firebase/database-types@1.0.8':
+-    resolution: {integrity: sha512-6lPWIGeufhUq1heofZULyVvWFhD01TUrkkB9vyhmksjZ4XF7NaivQp9rICMk7QNhqwa+uDCaj4j+Q8qqcSVZ9g==}
+-
+-  '@firebase/database@1.0.12':
+-    resolution: {integrity: sha512-psFl5t6rSFHq3i3fnU1QQlc4BB9Hnhh8TgEqvQlPPm8kDLw8gYxvjqYw3c5CZW0+zKR837nwT6im/wtJUivMKw==}
+-    engines: {node: '>=18.0.0'}
+-
+-  '@firebase/firestore-compat@0.3.43':
+-    resolution: {integrity: sha512-zxg7YS07XQnTetGs3GADM/eA6HB4vWUp+Av4iugmTbft0fQxuTSnGm7ifctaYuR7VMTPckU9CW+oFC9QUNSYvg==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/firestore-types@3.0.3':
+-    resolution: {integrity: sha512-hD2jGdiWRxB/eZWF89xcK9gF8wvENDJkzpVFb4aGkzfEaKxVRD1kjz1t1Wj8VZEp2LCB53Yx1zD8mrhQu87R6Q==}
+-    peerDependencies:
+-      '@firebase/app-types': 0.x
+-      '@firebase/util': 1.x
+-
+-  '@firebase/firestore@4.7.8':
+-    resolution: {integrity: sha512-eDvVJ/I5vSmIdGmLHJAK1OcviigIxjjia6i5/AkMFq6vZMt7CBXA0B5Xz9pGRCZ7WewFcsCbK1ZUQoYJ91+Cew==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/functions-compat@0.3.19':
+-    resolution: {integrity: sha512-uw4tR8NcJCDu86UD63Za8A8SgFgmAVFb1XsGlkuBY7gpLyZWEFavWnwRkZ/8cUwpqUhp/SptXFZ1WFJSnOokLw==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/functions-types@0.6.3':
+-    resolution: {integrity: sha512-EZoDKQLUHFKNx6VLipQwrSMh01A1SaL3Wg6Hpi//x6/fJ6Ee4hrAeswK99I5Ht8roiniKHw4iO0B1Oxj5I4plg==}
+-
+-  '@firebase/functions@0.12.2':
+-    resolution: {integrity: sha512-iKpFDoCYk/Qm+Qwv5ynRb9/yq64QOt0A0+t9NuekyAZnSoV56kSNq/PmsVmBauar5SlmEjhHk6QKdMBP9S0gXA==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/installations-compat@0.2.12':
+-    resolution: {integrity: sha512-RhcGknkxmFu92F6Jb3rXxv6a4sytPjJGifRZj8MSURPuv2Xu+/AispCXEfY1ZraobhEHTG5HLGsP6R4l9qB5aA==}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/installations-types@0.5.3':
+-    resolution: {integrity: sha512-2FJI7gkLqIE0iYsNQ1P751lO3hER+Umykel+TkLwHj6plzWVxqvfclPUZhcKFVQObqloEBTmpi2Ozn7EkCABAA==}
+-    peerDependencies:
+-      '@firebase/app-types': 0.x
+-
+-  '@firebase/installations@0.6.12':
+-    resolution: {integrity: sha512-ES/WpuAV2k2YtBTvdaknEo7IY8vaGjIjS3zhnHSAIvY9KwTR8XZFXOJoZ3nSkjN1A5R4MtEh+07drnzPDg9vaw==}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/logger@0.4.4':
+-    resolution: {integrity: sha512-mH0PEh1zoXGnaR8gD1DeGeNZtWFKbnz9hDO91dIml3iou1gpOnLqXQ2dJfB71dj6dpmUjcQ6phY3ZZJbjErr9g==}
+-    engines: {node: '>=18.0.0'}
+-
+-  '@firebase/messaging-compat@0.2.16':
+-    resolution: {integrity: sha512-9HZZ88Ig3zQ0ok/Pwt4gQcNsOhoEy8hDHoGsV1am6ulgMuGuDVD2gl11Lere2ksL+msM12Lddi2x/7TCqmODZw==}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/messaging-interop-types@0.2.3':
+-    resolution: {integrity: sha512-xfzFaJpzcmtDjycpDeCUj0Ge10ATFi/VHVIvEEjDNc3hodVBQADZ7BWQU7CuFpjSHE+eLuBI13z5F/9xOoGX8Q==}
+-
+-  '@firebase/messaging@0.12.16':
+-    resolution: {integrity: sha512-VJ8sCEIeP3+XkfbJA7410WhYGHdloYFZXoHe/vt+vNVDGw8JQPTQSVTRvjrUprEf5I4Tbcnpr2H34lS6zhCHSA==}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/performance-compat@0.2.13':
+-    resolution: {integrity: sha512-pB0SMQj2TLQ6roDcX0YQDWvUnVgsVOl0VnUvyT/VBdCUuQYDHobZsPEuQsoEqmPA44KS/Gl0oyKqf+I8UPtRgw==}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/performance-types@0.2.3':
+-    resolution: {integrity: sha512-IgkyTz6QZVPAq8GSkLYJvwSLr3LS9+V6vNPQr0x4YozZJiLF5jYixj0amDtATf1X0EtYHqoPO48a9ija8GocxQ==}
+-
+-  '@firebase/performance@0.7.0':
+-    resolution: {integrity: sha512-L91PwYuiJdKXKSRqsWNicvTppAJVzKjye03UlegeD6TkpKjb93T8AmJ9B0Mt0bcWHCNtnnRBCdSCvD2U9GZDjw==}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/remote-config-compat@0.2.12':
+-    resolution: {integrity: sha512-91jLWPtubIuPBngg9SzwvNCWzhMLcyBccmt7TNZP+y1cuYFNOWWHKUXQ3IrxCLB7WwLqQaEu7fTDAjHsTyBsSw==}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/remote-config-types@0.4.0':
+-    resolution: {integrity: sha512-7p3mRE/ldCNYt8fmWMQ/MSGRmXYlJ15Rvs9Rk17t8p0WwZDbeK7eRmoI1tvCPaDzn9Oqh+yD6Lw+sGLsLg4kKg==}
+-
+-  '@firebase/remote-config@0.5.0':
+-    resolution: {integrity: sha512-weiEbpBp5PBJTHUWR4GwI7ZacaAg68BKha5QnZ8Go65W4oQjEWqCW/rfskABI/OkrGijlL3CUmCB/SA6mVo0qA==}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/storage-compat@0.3.16':
+-    resolution: {integrity: sha512-EeMuok/s0r938lEomia8XILEqSYULm7HcYZ/GTZLDWur0kMf2ktuPVZiTdRiwEV3Iki7FtQO5txrQ/0pLRVLAw==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app-compat': 0.x
+-
+-  '@firebase/storage-types@0.8.3':
+-    resolution: {integrity: sha512-+Muk7g9uwngTpd8xn9OdF/D48uiQ7I1Fae7ULsWPuKoCH3HU7bfFPhxtJYzyhjdniowhuDpQcfPmuNRAqZEfvg==}
+-    peerDependencies:
+-      '@firebase/app-types': 0.x
+-      '@firebase/util': 1.x
+-
+-  '@firebase/storage@0.13.6':
+-    resolution: {integrity: sha512-BEJLYQzVgAoglRl5VRIRZ91RRBZgS/O37/PSGQJBYNuoLmFZUrtwrlLTOAwG776NlO9VQR+K2j15/36Lr2EqHA==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-
+-  '@firebase/util@1.10.3':
+-    resolution: {integrity: sha512-wfoF5LTy0m2ufUapV0ZnpcGQvuavTbJ5Qr1Ze9OJGL70cSMvhDyjS4w2121XdA3lGZSTOsDOyGhpoDtYwck85A==}
+-    engines: {node: '>=18.0.0'}
+-
+-  '@firebase/vertexai@1.0.4':
+-    resolution: {integrity: sha512-Nkf/r4u166b4Id6zrrW0Qtg1KyZpQvvYchtkebamnHtIfY+Qnt51I/sx4Saos/WrmO8SnrSU850LfmJ7pehYXg==}
+-    engines: {node: '>=18.0.0'}
+-    peerDependencies:
+-      '@firebase/app': 0.x
+-      '@firebase/app-types': 0.x
+-
+-  '@firebase/webchannel-wrapper@1.0.3':
+-    resolution: {integrity: sha512-2xCRM9q9FlzGZCdgDMJwc0gyUkWFtkosy7Xxr6sFgQwn+wMNIWd7xIvYNauU1r64B5L5rsGKy/n9TKJ0aAFeqQ==}
+-
+   '@floating-ui/core@1.6.9':
+     resolution: {integrity: sha512-uMXCuQ3BItDUbAMhIXw7UPXRfAlOAvZzdK9BWpE60MCn+Svt3aLn9jsPTi/WNGlRUu2uI0v5S7JiIUsbsvh3fw==}
+ 
+@@ -1845,15 +1623,6 @@ packages:
+   '@floating-ui/utils@0.2.9':
+     resolution: {integrity: sha512-MDWhGtE+eHw5JW7lq4qhc5yRLS11ERl1c7Z6Xd0a58DozHES6EnNNwUWbMiG4J9Cgj053Bhk8zvlhFYKVhULwg==}
+ 
+-  '@grpc/grpc-js@1.9.15':
+-    resolution: {integrity: sha512-nqE7Hc0AzI+euzUwDAy0aY5hCp10r734gMGRdU+qOPX0XSceI2ULrcXB5U2xSc5VkWwalCj4M7GzCAygZl2KoQ==}
+-    engines: {node: ^8.13.0 || >=10.10.0}
+-
+-  '@grpc/proto-loader@0.7.13':
+-    resolution: {integrity: sha512-AiXO/bfe9bmxBjxxtYxFAXGZvMaN5s8kO+jBHAJCON8rJoB5YS/D6X7ZNc6XQkuHNmyl4CYaMI1fJ/Gn27RGGw==}
+-    engines: {node: '>=6'}
+-    hasBin: true
+-
+   '@humanwhocodes/config-array@0.5.0':
+     resolution: {integrity: sha512-FagtKFz74XrTl7y6HCzQpwDfXP0yhxe9lHLD1UZxjvZIcbyRz8zTFF/yYNfSfzU414eDwZ1SrO0Qvtyf+wFMQg==}
+     engines: {node: '>=10.10.0'}
+@@ -1972,6 +1741,10 @@ packages:
+   '@nicolo-ribaudo/eslint-scope-5-internals@5.1.1-v1':
+     resolution: {integrity: sha512-54/JRvkLIzzDWshCWfuhadfrfZVPiElY8Fcgmg1HroEly/EDSszzhBAsarCux+D/kOslTRquNzuyGSmUSTTHGg==}
+ 
++  '@noble/ciphers@1.3.0':
++    resolution: {integrity: sha512-2I0gnIVPtfnMw9ee9h1dJG7tp81+8Ob3OJb3Mv37rx5L40/b0i7djjCVvGOVqc9AEIQyvyu1i6ypKdFw8R8gQw==}
++    engines: {node: ^14.21.3 || >=16}
++
+   '@nodelib/fs.scandir@2.1.5':
+     resolution: {integrity: sha512-vq24Bq3ym5HEQm2NKCr3yXDwjc7vTsEThRDnkp2DK9p1uqLR+DHurm/NOTo0KG7HYHU7eppKZj3MyqYuMBf62g==}
+     engines: {node: '>= 8'}
+@@ -2079,36 +1852,6 @@ packages:
+   '@polka/url@1.0.0-next.28':
+     resolution: {integrity: sha512-8LduaNlMZGwdZ6qWrKlfa+2M4gahzFkprZiAt2TF8uS0qQgBizKXpXURqvTJ4WtmupWxaLqjRb2UCTe72mu+Aw==}
+ 
+-  '@protobufjs/aspromise@1.1.2':
+-    resolution: {integrity: sha512-j+gKExEuLmKwvz3OgROXtrJ2UG2x8Ch2YZUxahh+s1F2HZ+wAceUNLkvy6zKCPVRkU++ZWQrdxsUeQXmcg4uoQ==}
+-
+-  '@protobufjs/base64@1.1.2':
+-    resolution: {integrity: sha512-AZkcAA5vnN/v4PDqKyMR5lx7hZttPDgClv83E//FMNhR2TMcLUhfRUBHCmSl0oi9zMgDDqRUJkSxO3wm85+XLg==}
+-
+-  '@protobufjs/codegen@2.0.4':
+-    resolution: {integrity: sha512-YyFaikqM5sH0ziFZCN3xDC7zeGaB/d0IUb9CATugHWbd1FRFwWwt4ld4OYMPWu5a3Xe01mGAULCdqhMlPl29Jg==}
+-
+-  '@protobufjs/eventemitter@1.1.0':
+-    resolution: {integrity: sha512-j9ednRT81vYJ9OfVuXG6ERSTdEL1xVsNgqpkxMsbIabzSo3goCjDIveeGv5d03om39ML71RdmrGNjG5SReBP/Q==}
+-
+-  '@protobufjs/fetch@1.1.0':
+-    resolution: {integrity: sha512-lljVXpqXebpsijW71PZaCYeIcE5on1w5DlQy5WH6GLbFryLUrBD4932W/E2BSpfRJWseIL4v/KPgBFxDOIdKpQ==}
+-
+-  '@protobufjs/float@1.0.2':
+-    resolution: {integrity: sha512-Ddb+kVXlXst9d+R9PfTIxh1EdNkgoRe5tOX6t01f1lYWOvJnSPDBlG241QLzcyPdoNTsblLUdujGSE4RzrTZGQ==}
+-
+-  '@protobufjs/inquire@1.1.0':
+-    resolution: {integrity: sha512-kdSefcPdruJiFMVSbn801t4vFK7KB/5gd2fYvrxhuJYg8ILrmn9SKSX2tZdV6V+ksulWqS7aXjBcRXl3wHoD9Q==}
+-
+-  '@protobufjs/path@1.1.2':
+-    resolution: {integrity: sha512-6JOcJ5Tm08dOHAbdR3GrvP+yUUfkjG5ePsHYczMFLq3ZmMkAD98cDgcT2iA1lJ9NVwFd4tH/iSSoe44YWkltEA==}
+-
+-  '@protobufjs/pool@1.1.0':
+-    resolution: {integrity: sha512-0kELaGSIDBKvcgS4zkjz1PeddatrjYcmMWOlAuAPwAeccUrPHdUqo/J6LiymHHEiJT5NrF1UVwxY14f+fy4WQw==}
+-
+-  '@protobufjs/utf8@1.1.0':
+-    resolution: {integrity: sha512-Vvn3zZrhQZkkBE8LSuW3em98c0FwgO4nxzv6OdSxPKJIEKY2bGbHn+mhGIPerzI4twdxaP8/0+06HBpwf345Lw==}
+-
+   '@radix-ui/number@1.1.1':
+     resolution: {integrity: sha512-MkKCwxlXTgz6CFoJx3pCwn07GKp36+aZyu/u2Ln2VrA5DcdyCZkASEDBTd8x5whTQQL5CiYf4prXKLcgQdv29g==}
+ 
+@@ -2799,46 +2542,6 @@ packages:
+   '@radix-ui/rect@1.1.1':
+     resolution: {integrity: sha512-HPwpGIzkl28mWyZqG52jiqDJ12waP11Pa1lGoiyUkIEuMLBP0oeK/C89esbXrxsky5we7dfd8U58nm0SgAWpVw==}
+ 
+-  '@rollup/plugin-babel@5.3.1':
+-    resolution: {integrity: sha512-WFfdLWU/xVWKeRQnKmIAQULUI7Il0gZnBIH/ZFO069wYIfPu+8zrfp/KMW0atmELoRDq8FbiP3VCss9MhCut7Q==}
+-    engines: {node: '>= 10.0.0'}
+-    peerDependencies:
+-      '@babel/core': ^7.0.0
+-      '@types/babel__core': ^7.1.9
+-      rollup: ^1.20.0||^2.0.0
+-    peerDependenciesMeta:
+-      '@types/babel__core':
+-        optional: true
+-
+-  '@rollup/plugin-node-resolve@15.3.1':
+-    resolution: {integrity: sha512-tgg6b91pAybXHJQMAAwW9VuWBO6Thi+q7BCNARLwSqlmsHz0XYURtGvh/AuwSADXSI4h/2uHbs7s4FzlZDGSGA==}
+-    engines: {node: '>=14.0.0'}
+-    peerDependencies:
+-      rollup: ^2.78.0||^3.0.0||^4.0.0
+-    peerDependenciesMeta:
+-      rollup:
+-        optional: true
+-
+-  '@rollup/plugin-replace@2.4.2':
+-    resolution: {integrity: sha512-IGcu+cydlUMZ5En85jxHH4qj2hta/11BHq95iHEyb2sbgiN0eCdzvUcHw5gt9pBL5lTi4JDYJ1acCoMGpTvEZg==}
+-    peerDependencies:
+-      rollup: ^1.20.0 || ^2.0.0
+-
+-  '@rollup/plugin-terser@0.4.4':
+-    resolution: {integrity: sha512-XHeJC5Bgvs8LfukDwWZp7yeqin6ns8RTl2B9avbejt6tZqsqvVoWI7ZTQrcNsfKEDWBTnTxM8nMDkO2IFFbd0A==}
+-    engines: {node: '>=14.0.0'}
+-    peerDependencies:
+-      rollup: ^2.0.0||^3.0.0||^4.0.0
+-    peerDependenciesMeta:
+-      rollup:
+-        optional: true
+-
+-  '@rollup/pluginutils@3.1.0':
+-    resolution: {integrity: sha512-GksZ6pr6TpIjHm8h9lSQ8pi8BE9VeubNT0OMJ3B5uZJ8pz73NPiqOtCog/x2/QzM1ENChPKxMDhiQuRHsqc+lg==}
+-    engines: {node: '>= 8.0.0'}
+-    peerDependencies:
+-      rollup: ^1.20.0||^2.0.0
+-
+   '@rollup/pluginutils@4.2.1':
+     resolution: {integrity: sha512-iKnFXr7NkdZAIHiIWE+BX5ULi/ucVFYWD6TbAV+rZctiRTY2PL6tsIKhoIOaoskiWAkgu+VsbXgUVDNLHf+InQ==}
+     engines: {node: '>= 8.0.0'}
+@@ -3020,9 +2723,6 @@ packages:
+   '@socket.io/component-emitter@3.1.2':
+     resolution: {integrity: sha512-9BCxFwvbGg/RsZK9tjXd8s4UcwR0MWeFQ1XEKIQVVvAGJyINdrqKMcTRyLoK8Rse1GjzLV9cwjWV1olXRWEXVA==}
+ 
+-  '@surma/rollup-plugin-off-main-thread@2.2.3':
+-    resolution: {integrity: sha512-lR8q/9W7hZpMWweNiAKU7NQerBnzQQLvi8qnTDU/fxItPhtZVMbPV3lbCwjhIlNBe9Bbr5V+KHshvWmVSG9cxQ==}
+-
+   '@svgr/babel-plugin-add-jsx-attribute@8.0.0':
+     resolution: {integrity: sha512-b9MIk7yhdS1pMCZM8VeNfUlSKVRhsHZNMl5O9SfaX0l0t5wjdgu4IDzGB8bpnGBBOjGST3rRFVsaaEtI4W6f7g==}
+     engines: {node: '>=14'}
+@@ -3133,9 +2833,6 @@ packages:
+   '@types/eslint@9.6.1':
+     resolution: {integrity: sha512-FXx2pKgId/WyYo2jXw63kk7/+TY7u7AziEJxJAnSFzHlqTAS3Ync6SvgYAN/k4/PQpnnVuzoMuVnByKK2qp0ag==}
+ 
+-  '@types/estree@0.0.39':
+-    resolution: {integrity: sha512-EYNwp3bU+98cpU4lAWYYL7Zz+2gryWH1qbdDTidVd6hkiR6weksdbMadyXKXNPEkQFhXM+hVO9ZygomHXp+AIw==}
+-
+   '@types/estree@1.0.6':
+     resolution: {integrity: sha512-AYnb1nQyY49te+VRAVgmzfcgjYS91mY5P0TKUDCLEM+gNnA+3T6rWITXRLYCpahpqSQbN5cE+gHpnPyXjHWxcw==}
+ 
+@@ -3183,9 +2880,6 @@ packages:
+   '@types/resize-observer-browser@0.1.7':
+     resolution: {integrity: sha512-G9eN0Sn0ii9PWQ3Vl72jDPgeJwRWhv2Qk/nQkJuWmRmOB4HX3/BhD5SE1dZs/hzPZL/WKnvF0RHdTSG54QJFyg==}
+ 
+-  '@types/resolve@1.20.2':
+-    resolution: {integrity: sha512-60BCwRFOZCQhDncwQdxxeOEEkbc5dIMccYLwbxsS4TUNeVECQ/pBJ0j09mrHOl/JJvpRPGwO9SvE4nR2Nb/a4Q==}
+-
+   '@types/semver@7.5.8':
+     resolution: {integrity: sha512-I8EUhyrgfLrcTkzV3TSsGyl1tSuPrEDzr0yd5m90UgNxQkyDXULk3b6MlQqTCpZpNtWe1K0hzclnZkTcLBe2UQ==}
+ 
+@@ -3196,9 +2890,6 @@ packages:
+   '@types/tinycolor2@1.4.6':
+     resolution: {integrity: sha512-iEN8J0BoMnsWBqjVbWH/c0G0Hh7O21lpR2/+PrvAVgWdzL7eexIFm4JN/Wn10PTcmNdtS6U67r499mlWMXOxNw==}
+ 
+-  '@types/trusted-types@2.0.7':
+-    resolution: {integrity: sha512-ScaPdn1dQczgbl0QFTeTOmVHFULt394XJgOQNoyVhZ6r2vLnMLJfBPd53SB52T/3G36VI1/g2MZaX0cwDuXsfw==}
+-
+   '@types/yauzl@2.10.3':
+     resolution: {integrity: sha512-oJoftv0LSuaDZE3Le4DbKX+KS9G36NzOeSap90UIK0yMA/NhKJhqlSGtNDORNRaIbQfzjXDrQa0ytJ6mNRGz/Q==}
+ 
+@@ -3541,10 +3232,6 @@ packages:
+   asynckit@0.4.0:
+     resolution: {integrity: sha512-Oei9OH4tRh0YqU3GxhX79dM/mwVgvbZJaSNaRk+bshkj0S5cfHcgYakreBjrHwatXKbz+IoIdYLxrKim2MjW0Q==}
+ 
+-  at-least-node@1.0.0:
+-    resolution: {integrity: sha512-+q/t7Ekv1EDY2l6Gda6LLiX14rU9TV20Wa3ofeQmwPFZbOMo9DXrLbOjFaaclkXKWidIaopwAObQDqwWtGUjqg==}
+-    engines: {node: '>= 4.0.0'}
+-
+   autoprefixer@10.4.7:
+     resolution: {integrity: sha512-ypHju4Y2Oav95SipEcCcI5J7CGPuvz8oat7sUtYj3ClK44bldfvtvcxK6IEK++7rqB7YchDGzweZIBG+SD0ZAA==}
+     engines: {node: ^10 || ^12 || >=14}
+@@ -3755,10 +3442,6 @@ packages:
+   client-only@0.0.1:
+     resolution: {integrity: sha512-IV3Ou0jSMzZrd3pZ48nLkT9DA7Ag1pnPzaiQhpW7c3RbcqqzvzzVu+L8gfqMp/8IM2MQtSiqaCxrrcfu8I8rMA==}
+ 
+-  cliui@8.0.1:
+-    resolution: {integrity: sha512-BSeNnyus75C4//NQ9gQt1/csTXyo/8Sb+afLAkzAptFuMsod9HFokGNudZpi/oQV73hnVK+sR+5PVRMd+Dr7YQ==}
+-    engines: {node: '>=12'}
+-
+   clsx@1.1.1:
+     resolution: {integrity: sha512-6/bPho624p3S2pMyvP5kKBPXnI3ufHLObBFCfgx+LkeR5lg2XYy2hqZqUf45ypD8COn2bhgGJSUE+l5dhNBieA==}
+     engines: {node: '>=6'}
+@@ -3794,10 +3477,6 @@ packages:
+     resolution: {integrity: sha512-KRs7WVDKg86PWiuAqhDrAQnTXZKraVcCc6vFdL14qrZ/DcWwuRo7VoiYXalXO7S5GKpqYiVEwCbgFDfxNHKJBQ==}
+     engines: {node: ^12.20.0 || >=14}
+ 
+-  common-tags@1.8.2:
+-    resolution: {integrity: sha512-gk/Z852D2Wtb//0I+kRFNKKE9dIIVirjoqPoA1wJU+XePVXZfGeBpk45+A1rKO4Q43prqWBNY/MiIeRLbPWUaA==}
+-    engines: {node: '>=4.0.0'}
+-
+   concat-map@0.0.1:
+     resolution: {integrity: sha512-/Srv4dswyQNBfohGpz9o6Yb3Gz3SrUDqBH5rTuhGR7ahtlbYKnVxw2bCFMRljaA7EXHaXZ8wsHdodFvbkhKmqg==}
+ 
+@@ -3856,10 +3535,6 @@ packages:
+     resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
+     engines: {node: '>= 8'}
+ 
+-  crypto-random-string@2.0.0:
+-    resolution: {integrity: sha512-v1plID3y9r/lPhviJ1wrXpLeyUIGAZ2SHNYTEapm7/8A9nLPoyvVp3RK/EPFqn5kEznyWgYZNsRtYYIWbuG8KA==}
+-    engines: {node: '>=8'}
+-
+   css-select@4.3.0:
+     resolution: {integrity: sha512-wPpOYtnsVontu2mODhA19JrqWxNsfdatRKd64kmpRbQgh1KtItko5sTnEpPdpSaJszTOhEMlF/RPz28qj4HqhQ==}
+ 
+@@ -3948,10 +3623,6 @@ packages:
+   deep-is@0.1.4:
+     resolution: {integrity: sha512-oIPzksmTg4/MriiaYGO+okXDT7ztn/w3Eptv/+gSIdMdKsJo0u4CfYNFJPy+4SKMuCqGw2wxnA+URMg3t8a/bQ==}
+ 
+-  deepmerge@4.3.1:
+-    resolution: {integrity: sha512-3sUqbMEc77XqpdNO7FRyRog+eW3ph+GYCbj+rK+uYyRMuwsVy0rMiVtPn+QJlKFvWP/1PYpapqYn0Me2knFn+A==}
+-    engines: {node: '>=0.10.0'}
+-
+   define-data-property@1.1.4:
+     resolution: {integrity: sha512-rBMvIzlpA8v6E+SJZoo++HAYqsLrkg7MSfIinMPFhmkorw7X+dOXVJQs+QT69zGkzMyfDnIMN2Wid1+NbL3T+A==}
+     engines: {node: '>= 0.4'}
+@@ -4328,9 +3999,6 @@ packages:
+     resolution: {integrity: sha512-MMdARuVEQziNTeJD8DgMqmhwR11BRQ/cBP+pLtYdSTnf3MIO8fFeiINEbX36ZdNlfU/7A9f3gUw49B3oQsvwBA==}
+     engines: {node: '>=4.0'}
+ 
+-  estree-walker@1.0.1:
+-    resolution: {integrity: sha512-1fMXF3YP4pZZVozF8j/ZLfvnR8NSIljt56UhbZ5PeeDmmGHpgpdwQt7ITlGvYaQukCvuBRMLEiKiYC+oeIg4cg==}
+-
+   estree-walker@2.0.2:
+     resolution: {integrity: sha512-Rfkk/Mp/DL7JVje3u18FxFujQlTNR2q6QfMSMB7AvCBx91NGj/ba3kCfza0f6dVDbw7YlRf/nDrn7pQrCCyQ/w==}
+ 
+@@ -4386,21 +4054,9 @@ packages:
+   fastq@1.19.1:
+     resolution: {integrity: sha512-GwLTyxkCXjXbxqIhTsMI2Nui8huMPtnxg7krajPJAjnEG/iiOS7i+zCtWGZR9G0NBKbXKh6X9m9UIsYX/N6vvQ==}
+ 
+-  faye-websocket@0.11.4:
+-    resolution: {integrity: sha512-CzbClwlXAuiRQAlUyfqPgvPoNKTckTPGfwZV4ZdAhVcP2lh9KUxJg2b5GkE7XbjKQ3YJnQ9z6D9ntLAlB+tP8g==}
+-    engines: {node: '>=0.8.0'}
+-
+   fd-slicer@1.1.0:
+     resolution: {integrity: sha512-cE1qsB/VwyQozZ+q1dGxR8LBYNZeofhEdUNGSMbQD3Gw2lAzX9Zb3uIU6Ebc/Fmyjo9AWWfnn0AUCHqtevs/8g==}
+ 
+-  fdir@6.4.3:
+-    resolution: {integrity: sha512-PMXmW2y1hDDfTSRc9gaXIuCCRpuoz3Kaz8cUelp3smouvfT632ozg2vrT6lJsHKKOF59YLbOGfAWGUcKEfRMQw==}
+-    peerDependencies:
+-      picomatch: ^3 || ^4
+-    peerDependenciesMeta:
+-      picomatch:
+-        optional: true
+-
+   fflate@0.8.2:
+     resolution: {integrity: sha512-cPJU47OaAoCbg0pBvzsgpTPhmhqI5eJjh/JIu8tPj5q+T7iLvW/JAYUqmE7KOB4R1ZyEhzBaIQpQpardBF5z8A==}
+ 
+@@ -4423,9 +4079,6 @@ packages:
+     resolution: {integrity: sha512-PpOwAdQ/YlXQ2vj8a3h8IipDuYRi3wceVQQGYWxNINccq40Anw7BlsEXCMbt1Zt+OLA6Fq9suIpIWD0OsnISlw==}
+     engines: {node: '>=8'}
+ 
+-  firebase@11.3.1:
+-    resolution: {integrity: sha512-P4YVFM0Bm2d8aO61SCEMF8E1pYgieGLrmr/LFw7vs6sAMebwuwHt+Wug+1qL2fhAHWPwpWbCLsdJH8NQ+4Sw8Q==}
+-
+   flat-cache@3.2.0:
+     resolution: {integrity: sha512-CYcENa+FtcUKLmhhqyctpclsq7QF38pKjZHsGNiSQF5r4FtoKDWabFDl3hzaEQMvT1LHEysw5twgLvpYYb4vbw==}
+     engines: {node: ^10.12.0 || >=12.0.0}
+@@ -4471,10 +4124,6 @@ packages:
+     resolution: {integrity: sha512-Z4XaCL6dUDHfP/jT25jJKMmtxvuwbkrD1vNSMFlo9lNLY2c5FHYSQgHPRZUjAB26TpDEoW9HCOgplrdbaPV/ew==}
+     engines: {node: '>=14.14'}
+ 
+-  fs-extra@9.1.0:
+-    resolution: {integrity: sha512-hcg3ZmepS30/7BSFqRvoo3DOMQu7IjqxO5nCDt+zM9XWjb33Wg7ziNT+Qvqbuc3+gWpzO02JubVyk2G4Zvo1OQ==}
+-    engines: {node: '>=10'}
+-
+   fs.realpath@1.0.0:
+     resolution: {integrity: sha512-OO0pH2lK6a0hZnAdau5ItzHPI6pUlvI7jMVnxUQRtw4owF2wk8lOSabtGDCTP4Ggrg2MbGnWO9X8K1t4+fGMDw==}
+ 
+@@ -4509,10 +4158,6 @@ packages:
+     resolution: {integrity: sha512-3hN7NaskYvMDLQY55gnW3NQ+mesEAepTqlg+VEbj7zzqEMBVNhzcGYYeqFo/TlYz6eQiFcp1HcsCZO+nGgS8zg==}
+     engines: {node: '>=6.9.0'}
+ 
+-  get-caller-file@2.0.5:
+-    resolution: {integrity: sha512-DyFP3BM/3YHTQOCUL/w0OZHR0lpKeGrxotcHWcqNEdnltqFwXVfhEBQ94eIo34AfQpo0rGki4cyIiftY06h2Fg==}
+-    engines: {node: 6.* || 8.* || >= 10.*}
+-
+   get-func-name@2.0.2:
+     resolution: {integrity: sha512-8vXOvuE167CtIc3OyItco7N/dpRtBbYOsPsXCz7X/PMnlGjYjSGuZJgM1Y7mmew7BKf9BqvLX2tnOVy1BBUsxQ==}
+ 
+@@ -4524,9 +4169,6 @@ packages:
+     resolution: {integrity: sha512-FJhYRoDaiatfEkUK8HKlicmu/3SGFD51q3itKDGoSTysQJBnfOcxU5GxnhE1E6soB76MbT0MBtnKJuXyAx+96Q==}
+     engines: {node: '>=6'}
+ 
+-  get-own-enumerable-property-symbols@3.0.2:
+-    resolution: {integrity: sha512-I0UBV/XOz1XkIJHEUDMZAbzCThU/H8DxmSfmdGcKPnVhu2VfFqr34jr9777IyaTYvxjedWhqVIilEDsCdP5G6g==}
+-
+   get-proto@1.0.1:
+     resolution: {integrity: sha512-sTSfBjoXBp89JvIKIefqw7U2CCebsc74kiY6awiGogKtoSGbgjYE/G/+l9sF3MWFPNc9IcoOC4ODfKHfxFmp0g==}
+     engines: {node: '>= 0.4'}
+@@ -4641,9 +4283,6 @@ packages:
+     engines: {node: '>=12'}
+     hasBin: true
+ 
+-  http-parser-js@0.5.9:
+-    resolution: {integrity: sha512-n1XsPy3rXVxlqxVioEWdC+0+M+SQw0DpJynwtOPo1X+ZlvdzTLtDBIJJlDQTnwZIFJrZSzSGmIOUdP8tu+SgLw==}
+-
+   http-proxy-agent@5.0.0:
+     resolution: {integrity: sha512-n2hY8YdoRE1i7r6M0w9DIw5GgZN0G25P8zLCRQ8rjXtTU3vsNFBI/vWK/UIeE6g5MUUz6avwAPXmL6Fy9D/90w==}
+     engines: {node: '>= 6'}
+@@ -4680,9 +4319,6 @@ packages:
+   idb-keyval@6.0.3:
+     resolution: {integrity: sha512-yh8V7CnE6EQMu9YDwQXhRxwZh4nv+8xm/HV4ZqK4IiYFJBWYGjJuykADJbSP+F/GDXUBwCSSNn/14IpGL81TuA==}
+ 
+-  idb@7.1.1:
+-    resolution: {integrity: sha512-gchesWBzyvGHRO9W8tzUWFDycow5gwjvFKfyV9FF32Y7F50yZMp7mP+T2mJIWFx49zicqyC4uefHM17o6xKIVQ==}
+-
+   ieee754@1.2.1:
+     resolution: {integrity: sha512-dcyqhDvX1C46lXZcVqCpK+FtMRQVdIMN6/Df5js2zouUsqG7I6sFxitIC+7KYK29KdXOLHdu9zL4sFnoVQnqaA==}
+ 
+@@ -4793,9 +4429,6 @@ packages:
+     resolution: {integrity: sha512-1Qed0/Hr2m+YqxnM09CjA2d/i6YZNfF6R2oRAOj36eUdS6qIV/huPJNSEpKbupewFs+ZsJlxsjjPbc0/afW6Lw==}
+     engines: {node: '>= 0.4'}
+ 
+-  is-module@1.0.0:
+-    resolution: {integrity: sha512-51ypPSPCoTEIN9dy5Oy+h4pShgJmPCygKfyRCISBI+JoWT/2oJvK8QPxmwv7b/p239jXrm9M1mlQbyKJ5A152g==}
+-
+   is-number-object@1.1.1:
+     resolution: {integrity: sha512-lZhclumE1G6VYD8VHe35wFaIif+CTy5SJIi5+3y4psDgWu4wPDoBhF8NxUOinEc7pHgiTsT6MaBb92rKhhD+Xw==}
+     engines: {node: '>= 0.4'}
+@@ -4804,10 +4437,6 @@ packages:
+     resolution: {integrity: sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==}
+     engines: {node: '>=0.12.0'}
+ 
+-  is-obj@1.0.1:
+-    resolution: {integrity: sha512-l4RyHgRqGN4Y3+9JHVrNqO+tN0rV5My76uW5/nuO4K1b6vw5G8d/cmFjP9tRfEsdhZNt0IFdZuK/c2Vr4Nb+Qg==}
+-    engines: {node: '>=0.10.0'}
+-
+   is-potential-custom-element-name@1.0.1:
+     resolution: {integrity: sha512-bCYeRA2rVibKZd+s2625gGnGF/t7DSqDs4dP7CrLA1m7jKWz6pps0LpYLJN8Q64HtmPKJ1hrN3nzPNKFEKOUiQ==}
+ 
+@@ -4815,10 +4444,6 @@ packages:
+     resolution: {integrity: sha512-MjYsKHO5O7mCsmRGxWcLWheFqN9DJ/2TmngvjKXihe6efViPqc274+Fx/4fYj/r03+ESvBdTXK0V6tA3rgez1g==}
+     engines: {node: '>= 0.4'}
+ 
+-  is-regexp@1.0.0:
+-    resolution: {integrity: sha512-7zjFAPO4/gwyQAAgRRmqeEeyIICSdmCqa3tsVHMdBzaXXRiqopZL4Cyghg/XulGWrtABTpbnYYzzIRffLkP4oA==}
+-    engines: {node: '>=0.10.0'}
+-
+   is-set@2.0.3:
+     resolution: {integrity: sha512-iPAjerrse27/ygGLxw+EBR9agv9Y6uLeYVJMu+QNCoouJ1/1ri0mGrcWpfCqFZuzzx3WjtwxG098X+n4OuRkPg==}
+     engines: {node: '>= 0.4'}
+@@ -4976,9 +4601,6 @@ packages:
+   json-schema-traverse@1.0.0:
+     resolution: {integrity: sha512-NM8/P9n3XjXhIZn1lLhkFaACTOURQXjWhV4BA/RnOv8xvgqtqpAX9IO4mRQxSx1Rlo4tqzeqb0sOlruaOy3dug==}
+ 
+-  json-schema@0.4.0:
+-    resolution: {integrity: sha512-es94M3nTIfsEPisRafak+HDLfHXnKBhV3vU5eqPcS3flIWqcxJWgXHXiey3YrpaNsanY5ei1VoYEbOzijuq9BA==}
+-
+   json-stable-stringify-without-jsonify@1.0.1:
+     resolution: {integrity: sha512-Bdboy+l7tA3OGW6FjyFHWkP5LuByj1Tk33Ljyq0axyzdk9//JSi2u3fP1QSmd1KNwq6VOKYGlAu87CisVir6Pw==}
+ 
+@@ -4994,10 +4616,6 @@ packages:
+   jsonfile@6.1.0:
+     resolution: {integrity: sha512-5dgndWOriYSm5cnYaJNhalLNDKOqFwyDB/rr1E9ZsGciGvKPs8R2xYGCacuf3z6K1YKDz182fd+fY3cn3pMqXQ==}
+ 
+-  jsonpointer@5.0.1:
+-    resolution: {integrity: sha512-p/nXbhSEcu3pZRdkW1OfJhpsVtW1gd4Wa1fnQc9YLiTfAjn0312eMKimbdIQzuZl9aa9xUGaRlP9T/CJE/ditQ==}
+-    engines: {node: '>=0.10.0'}
+-
+   jsx-ast-utils@3.3.5:
+     resolution: {integrity: sha512-ZZow9HBI5O6EPgSJLUb8n2NKgmVWTwCvHGwFuJlMjvLFqlGG6pjirPhtdsseaLZjSibD8eegzmYpUZwoIlj2cQ==}
+     engines: {node: '>=4.0'}
+@@ -5012,10 +4630,6 @@ packages:
+     resolution: {integrity: sha512-MbjN408fEndfiQXbFQ1vnd+1NoLDsnQW41410oQBXiyXDMYH5z505juWa4KUE1LqxRC7DgOgZDbKLxHIwm27hA==}
+     engines: {node: '>=0.10'}
+ 
+-  leven@3.1.0:
+-    resolution: {integrity: sha512-qsda+H8jTaUaN/x5vzW2rzc+8Rw4TAQ/4KjB46IwK5VH+IlVeeeje/EoZRpiXvIqjFgK84QffqPztGI3VBLG1A==}
+-    engines: {node: '>=6'}
+-
+   levn@0.4.1:
+     resolution: {integrity: sha512-+bT2uH4E5LGE7h/n3evcS/sQlJXCpIp6ym8OWJ5eV6+67Dsql/LaaT7qJBAt2rzfoa/5QBGBhxDix1dMt2kQKQ==}
+     engines: {node: '>= 0.8.0'}
+@@ -5053,18 +4667,12 @@ packages:
+     resolution: {integrity: sha512-t7hw9pI+WvuwNJXwk5zVHpyhIqzg2qTlklJOf0mVxGSbe3Fp2VieZcduNYjaLDoy6p9uGpQEGWG87WpMKlNq8g==}
+     engines: {node: '>=8'}
+ 
+-  lodash.camelcase@4.3.0:
+-    resolution: {integrity: sha512-TwuEnCnxbc3rAvhf/LbG7tJUDzhqXyFnv3dtzLOPgCG/hODL7WFnsbwktkD7yUV0RrreP/l1PALq/YSg6VvjlA==}
+-
+   lodash.debounce@4.0.8:
+     resolution: {integrity: sha512-FT1yDzDYEoYWhnSGnpE/4Kj1fLZkDFyqRb7fNt6FdYOSxlUWAtp42Eh6Wb0rGIv/m9Bgo7x4GhQbm5Ys4SG5ow==}
+ 
+   lodash.merge@4.6.2:
+     resolution: {integrity: sha512-0KpjqXRVvrYyCsX1swR/XTK0va6VQkQM6MNo7PqW77ByjAhoARA8EfrP1N4+KlKj8YS0ZUCtRT/YUuhyYDujIQ==}
+ 
+-  lodash.sortby@4.7.0:
+-    resolution: {integrity: sha512-HDWXG8isMntAyRF5vZ7xKuEvOhT4AhlRt/3czTSjvGUxjYCBVRQY48ViDHyfYz9VIoBkW4TMGQNapx+l3RUwdA==}
+-
+   lodash.throttle@4.1.1:
+     resolution: {integrity: sha512-wIkUCfVKpVsWo3JSZlc+8MB5it+2AN5W8J7YVMST30UrvcQNZ1Okbj+rbVniijTWE6FGYy4XJq/rHkas8qJMLQ==}
+ 
+@@ -5078,9 +4686,6 @@ packages:
+     resolution: {integrity: sha512-9fkkDevMefjg0mmzWFBW8YkFP91OrizzkW3diF7CpG+S2EYdy4+TVfGwz1zeF8x7hCx1ovSPTOE9Ngib74qqUg==}
+     engines: {node: '>=10'}
+ 
+-  long@5.3.1:
+-    resolution: {integrity: sha512-ka87Jz3gcx/I7Hal94xaN2tZEOPoUOEVftkQqZx2EeQRN7LGdfLlI3FvZ+7WDplm+vK2Urx9ULrvSowtdCieng==}
+-
+   loose-envify@1.4.0:
+     resolution: {integrity: sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q==}
+     hasBin: true
+@@ -5108,9 +4713,6 @@ packages:
+     resolution: {integrity: sha512-h5bgJWpxJNswbU7qCrV0tIKQCaS3blPDrqKWx+QxzuzL1zGUzij9XCWLrSLsJPu5t+eWA/ycetzYAO5IOMcWAQ==}
+     hasBin: true
+ 
+-  magic-string@0.25.9:
+-    resolution: {integrity: sha512-RmF0AsMzgt25qzqqLc1+MbHmhdx0ojF2Fvs4XnOqz2ZOBXzzkEwc/dJQZCYHAn7v1jbVOjAZfK8msRn4BxO4VQ==}
+-
+   magic-string@0.27.0:
+     resolution: {integrity: sha512-8UnnX2PeRAPZuN12svgR9j7M1uWMovg/CEnIwIG0LFkXSJJe4PdfUGiTGl8V9bsBHFUtfVINcSyYxd7q+kx9fA==}
+     engines: {node: '>=12'}
+@@ -5522,14 +5124,6 @@ packages:
+     engines: {node: '>=10.13.0'}
+     hasBin: true
+ 
+-  pretty-bytes@5.6.0:
+-    resolution: {integrity: sha512-FFw039TmrBqFK8ma/7OL3sDz/VytdtJr044/QUJtH0wK9lb9jLq9tJyIxUwtQJHwar2BqtiA4iCWSwo9JLkzFg==}
+-    engines: {node: '>=6'}
+-
+-  pretty-bytes@6.1.1:
+-    resolution: {integrity: sha512-mQUvGU6aUFQ+rNvTIAcZuWGRT9a6f6Yrg9bHs4ImKF+HZCEK+plBvnAZYSIQztknZF2qnzNtr6F8s0+IuptdlQ==}
+-    engines: {node: ^14.13.1 || >=16.0.0}
+-
+   pretty-format@27.5.1:
+     resolution: {integrity: sha512-Qb1gy5OrP5+zDf2Bvnzdl3jsTf1qXVMazbvCoKhtKqVs4/YK4ozX4gKQJJVyNe+cajNPn0KoC0MC3FUmaHWEmQ==}
+     engines: {node: ^10.13.0 || ^12.13.0 || ^14.15.0 || >=15.0.0}
+@@ -5545,10 +5139,6 @@ packages:
+   prop-types@15.8.1:
+     resolution: {integrity: sha512-oj87CgZICdulUohogVAR7AjlC0327U4el4L6eAvOqCeudMDVU0NThNaV+b9Df4dXgSP1gXMTnPdhfe/2qDH5cg==}
+ 
+-  protobufjs@7.4.0:
+-    resolution: {integrity: sha512-mRUWCc3KUU4w1jU8sGxICXH/gNS94DvI1gxqDvBzhj1JpcsimQkYiOJfwsPUykUI5ZaspFbSgmBLER8IrQ3tqw==}
+-    engines: {node: '>=12.0.0'}
+-
+   proxy-from-env@1.1.0:
+     resolution: {integrity: sha512-D+zkORCbA9f1tdWRK0RaCR3GPv50cMxcrz4X8k5LTSUD1Dkw47mKJEZQNunItRTkWwgtaUSo1RVFRIG9ZXiFYg==}
+ 
+@@ -5707,10 +5297,6 @@ packages:
+     resolution: {integrity: sha512-G08Dxvm4iDN3MLM0EsP62EDV9IuhXPR6blNz6Utcp7zyV3tr4HVNINt6MpaRWbxoOHT3Q7YN2P+jaHX8vUbgog==}
+     engines: {node: '>= 0.10'}
+ 
+-  require-directory@2.1.1:
+-    resolution: {integrity: sha512-fGxEI7+wsG9xrvdjsrlmL22OMTTiHRwAMroiEeMgq8gzoLC/PQr7RsRDSTLUg/bZAZtF+TVIkHc6/4RIKrui+Q==}
+-    engines: {node: '>=0.10.0'}
+-
+   require-from-string@2.0.2:
+     resolution: {integrity: sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw==}
+     engines: {node: '>=0.10.0'}
+@@ -5751,11 +5337,6 @@ packages:
+     resolution: {integrity: sha512-l0OE8wL34P4nJH/H2ffoaniAokM2qSmrtXHmlpvYr5AVVX8msAyW0l8NVJFDxlSK4u3Uh/f41cQheDVdnYijwQ==}
+     hasBin: true
+ 
+-  rollup@2.79.2:
+-    resolution: {integrity: sha512-fS6iqSPZDs3dr/y7Od6y5nha8dW1YnbgtsyotCVvoFGKbERG++CVRFv1meyGDE1SNItQA8BrnCw7ScdAhRJ3XQ==}
+-    engines: {node: '>=10.0.0'}
+-    hasBin: true
+-
+   rollup@4.34.9:
+     resolution: {integrity: sha512-nF5XYqWWp9hx/LrpC8sZvvvmq0TeTjQgaZHYmAgwysT9nh8sWnZhBnM8ZyVbbJFIQBLwHDNoMqsBZBbUo4U8sQ==}
+     engines: {node: '>=18.0.0', npm: '>=8.0.0'}
+@@ -5913,9 +5494,6 @@ packages:
+     resolution: {integrity: sha512-VZBmZP8WU3sMOZm1bdgTadsQbcscK0UM8oKxKVBs4XAhUo2Xxzm/OFMGBkPusxw9xL3Uy8LrzEqGqJhclsr0yA==}
+     deprecated: Unsupported
+ 
+-  smob@1.5.0:
+-    resolution: {integrity: sha512-g6T+p7QO8npa+/hNx9ohv1E5pVCmWrVCUzUXJyLdMmftX6ER0oiWY/w9knEonLpnOp6b6FenKnMfR8gqwWdwig==}
+-
+   snake-case@3.0.4:
+     resolution: {integrity: sha512-LAOh4z89bGQvl9pFfNF8V146i7o7/CqFPbqzYgP+yYzDIDeS9HaNFtXABamRW+AQzEVODcvE79ljJ+8a9YSdMg==}
+ 
+@@ -5942,15 +5520,6 @@ packages:
+     resolution: {integrity: sha512-UjgapumWlbMhkBgzT7Ykc5YXUT46F0iKu8SGXq0bcwP5dz/h0Plj6enJqjz1Zbq2l5WaqYnrVbwWOWMyF3F47g==}
+     engines: {node: '>=0.10.0'}
+ 
+-  source-map@0.8.0-beta.0:
+-    resolution: {integrity: sha512-2ymg6oRBpebeZi9UUNsgQ89bhx01TcTkmNTGnNO88imTmbSgy4nfujrgVEFKWpMTEGA11EDkTt7mqObTPdigIA==}
+-    engines: {node: '>= 8'}
+-    deprecated: The work that was done in this beta branch won't be included in future versions
+-
+-  sourcemap-codec@1.4.8:
+-    resolution: {integrity: sha512-9NykojV5Uih4lgo5So5dtw+f0JgJX30KCNI8gwhz2J9A15wD0Ml6tjHKwf6fTSa6fAdVBdZeNOs9eJ71qCk8vA==}
+-    deprecated: Please use @jridgewell/sourcemap-codec instead
+-
+   sprintf-js@1.0.3:
+     resolution: {integrity: sha512-D9cPgkvLlV3t3IzL0D0YLvGA9Ahk4PcvVwUbN0dSGr1aP0Nrt4AEnTUbuGvquEC0mA64Gqt1fzirlRs5ibXx8g==}
+ 
+@@ -6005,10 +5574,6 @@ packages:
+   string_decoder@1.3.0:
+     resolution: {integrity: sha512-hkRX8U1WjJFd8LsDJ2yQ/wWWxaopEsABU1XfkM8A+j0+85JAGppt16cr1Whg6KIbb4okU6Mql6BOj+uup/wKeA==}
+ 
+-  stringify-object@3.3.0:
+-    resolution: {integrity: sha512-rHqiFh1elqCQ9WPLIC8I0Q/g/wj5J1eMkyoiD6eoQApWHP0FtlK7rqnhmabL5VUY9JQCcqwwvlOaSuutekgyrw==}
+-    engines: {node: '>=4'}
+-
+   strip-ansi@6.0.1:
+     resolution: {integrity: sha512-Y38VPSHcqkFrCpFnQ9vuSXmquuv5oXOKpGeT6aGrr3o3Gc9AlVa6JBfUSOCnbxGGZF+/0ooI7KrPuUSztUdU5A==}
+     engines: {node: '>=8'}
+@@ -6017,10 +5582,6 @@ packages:
+     resolution: {integrity: sha512-vavAMRXOgBVNF6nyEEmL3DBK19iRpDcoIwW+swQ+CbGiu7lju6t+JklA1MHweoWtadgt4ISVUsXLyDq34ddcwA==}
+     engines: {node: '>=4'}
+ 
+-  strip-comments@2.0.1:
+-    resolution: {integrity: sha512-ZprKx+bBLXv067WTCALv8SSz5l2+XhpYCsVtSqlMnkAXMWDq+/ekVbl1ghqP9rUHTzv6sm/DwCOiYutU/yp1fw==}
+-    engines: {node: '>=10'}
+-
+   strip-final-newline@2.0.0:
+     resolution: {integrity: sha512-BrpvfNAE3dcvq7ll3xVumzjKjZQ5tI1sEUIKr3Uoks0XUl45St3FlatVqef9prk4jRDzhW6WZg+3bk93y6pLjA==}
+     engines: {node: '>=6'}
+@@ -6090,14 +5651,6 @@ packages:
+     resolution: {integrity: sha512-ujeqbceABgwMZxEJnk2HDY2DlnUZ+9oEcb1KzTVfYHio0UE6dG71n60d8D2I4qNvleWrrXpmjpt7vZeF1LnMZQ==}
+     engines: {node: '>=6'}
+ 
+-  temp-dir@2.0.0:
+-    resolution: {integrity: sha512-aoBAniQmmwtcKp/7BzsH8Cxzv8OL736p7v1ihGb5e9DJ9kTwGWHrQrVB5+lfVDzfGrdRzXch+ig7LHaY1JTOrg==}
+-    engines: {node: '>=8'}
+-
+-  tempy@0.6.0:
+-    resolution: {integrity: sha512-G13vtMYPT/J8A4X2SjdtBTphZlrp1gKv6hZiOjw14RCWg6GbHuQBGtjlx75xLbYV/wEc0D7G5K4rxKP/cXk8Bw==}
+-    engines: {node: '>=10'}
+-
+   terser-webpack-plugin@5.3.14:
+     resolution: {integrity: sha512-vkZjpUjb6OMS7dhV+tILUW6BhpDR7P2L/aQSAv+Uwk+m8KATX9EccViHTJR2qDtACKPIYndLGCyl3FMo+r2LMw==}
+     engines: {node: '>= 10.13.0'}
+@@ -6141,10 +5694,6 @@ packages:
+   tinyexec@0.3.2:
+     resolution: {integrity: sha512-KQQR9yN7R5+OSwaK0XQoj22pwHoTlgYqmUscPYoknOoWCWfj/5/ABTMRi69FrKU5ffPVh5QcFikpWJI/P1ocHA==}
+ 
+-  tinyglobby@0.2.12:
+-    resolution: {integrity: sha512-qkf4trmKSIiMTs/E63cxH+ojC2unam7rJ0WrauAzpT3ECNTxGRMlaXxVbfxMUC/w0LaYk6jQ4y/nGR9uBO3tww==}
+-    engines: {node: '>=12.0.0'}
+-
+   tinypool@1.0.2:
+     resolution: {integrity: sha512-al6n+QEANGFOMf/dmUMsuS5/r9B06uwlyNjZZql/zv8J7ybHCgoihBNORZCY2mzUuAnomQa2JdhyHKzZxPCrFA==}
+     engines: {node: ^18.0.0 || >=20.0.0}
+@@ -6176,9 +5725,6 @@ packages:
+   tr46@0.0.3:
+     resolution: {integrity: sha512-N3WMsuqV66lT30CrXNbEjx4GEwlow3v6rr4mCcv6prnfwhS01rkgyFdjPNBYd9br7LpXV1+Emh01fHnq2Gdgrw==}
+ 
+-  tr46@1.0.1:
+-    resolution: {integrity: sha512-dTpowEjclQ7Kgx5SdBkqRzVhERQXov8/l9Ft9dVM9fmg0W0KQSVaXX9T4i6twCPNtYiZM53lpSSUAwJbFPOHxA==}
+-
+   tr46@2.1.0:
+     resolution: {integrity: sha512-15Ih7phfcdP5YxqiB+iDtLoaTz4Nd35+IiAv0kQ5FNKHzXgdWqPoTIqEDDJmXceQt4JZk6lVPT8lnDlPpGDppw==}
+     engines: {node: '>=8'}
+@@ -6213,10 +5759,6 @@ packages:
+     resolution: {integrity: sha512-Acylog8/luQ8L7il+geoSxhEkazvkslg7PSNKOX59mbB9cOveP5aq9h74Y7YU8yDpJwetzQQrfIwtf4Wp4LKcw==}
+     engines: {node: '>=4'}
+ 
+-  type-fest@0.16.0:
+-    resolution: {integrity: sha512-eaBzG6MxNzEn9kiwvtre90cXaNLkmadMWa1zQMs3XORCXNbsH/OewwbxC5ia9dCxIxnTAsSxXJaa/p5y8DlvJg==}
+-    engines: {node: '>=10'}
+-
+   type-fest@0.20.2:
+     resolution: {integrity: sha512-Ne+eE4r0/iWnpAxD852z3A+N0Bt5RN//NjJwRd2VFHEmrywxf5vsZlh4R6lixl6B+wz/8d+maTSAkN1FIkI3LQ==}
+     engines: {node: '>=10'}
+@@ -6287,10 +5829,6 @@ packages:
+     resolution: {integrity: sha512-N6uOhuW6zO95P3Mel2I2zMsbsanvvtgn6jVqJv4vbVcz/JN0OkL9suomjQGmWtxJQXOCqUJvquc1sMeNz/IwlA==}
+     engines: {node: '>= 0.8.0'}
+ 
+-  unique-string@2.0.0:
+-    resolution: {integrity: sha512-uNaeirEPvpZWSgzwsPGtU2zVSTrn/8L5q/IexZmH0eH6SA73CmAA5U4GwORTxQAZs95TAXLNqeLoPPNO5gZfWg==}
+-    engines: {node: '>=8'}
+-
+   universalify@0.2.0:
+     resolution: {integrity: sha512-CJ1QgKmNg3CwvAv/kOFmtnEN05f0D/cn9QntgNOQlQF9dgvVTHj3t+8JPdjqawCHk7V/KA+fbUqzZ9XWhcqPUg==}
+     engines: {node: '>= 4.0.0'}
+@@ -6299,10 +5837,6 @@ packages:
+     resolution: {integrity: sha512-gptHNQghINnc/vTGIk0SOFGFNXw7JVrlRUtConJRlvaw6DuX0wO5Jeko9sWrMBhh+PsYAZ7oXAiOnf/UKogyiw==}
+     engines: {node: '>= 10.0.0'}
+ 
+-  upath@1.2.0:
+-    resolution: {integrity: sha512-aZwGpamFO61g3OlfT7OQCHqhGnW43ieH9WZeP7QxN/G/jS4jfqUkZxoryvJgVPEcrl5NL/ggHsSmLMHuH64Lhg==}
+-    engines: {node: '>=4'}
+-
+   update-browserslist-db@1.1.3:
+     resolution: {integrity: sha512-UxhIZQ+QInVdunkDAaiazvvT/+fXL5Osr0JZlJulepYu6Jd7qJtDZjlur0emRlT71EN3ScPoE7gvsuIKKNavKw==}
+     hasBin: true
+@@ -6401,18 +5935,6 @@ packages:
+     peerDependencies:
+       vite: '>=2.0.0'
+ 
+-  vite-plugin-pwa@0.21.1:
+-    resolution: {integrity: sha512-rkTbKFbd232WdiRJ9R3u+hZmf5SfQljX1b45NF6oLA6DSktEKpYllgTo1l2lkiZWMWV78pABJtFjNXfBef3/3Q==}
+-    engines: {node: '>=16.0.0'}
+-    peerDependencies:
+-      '@vite-pwa/assets-generator': ^0.2.6
+-      vite: ^3.1.0 || ^4.0.0 || ^5.0.0 || ^6.0.0
+-      workbox-build: ^7.3.0
+-      workbox-window: ^7.3.0
+-    peerDependenciesMeta:
+-      '@vite-pwa/assets-generator':
+-        optional: true
+-
+   vite-plugin-sitemap@0.7.1:
+     resolution: {integrity: sha512-4NRTkiWytLuAmcikckrLcLl9iYA20+5v6l8XshcOrzxH1WR8H0O3S6sTQYfjMrE8su/LG6Y0cTodvOdcOIxaLw==}
+ 
+@@ -6524,9 +6046,6 @@ packages:
+     resolution: {integrity: sha512-r0CEmvpH63r4T15ebFqeOjGqU4+EgTx4I510NtK35EMciSdcTxCw3Byy3JnBonz7iyIFZ0AbVo0bbFpEVuhCYA==}
+     hasBin: true
+ 
+-  web-vitals@4.2.4:
+-    resolution: {integrity: sha512-r4DIlprAGwJ7YM11VZp4R884m0Vmgr6EAKe3P+kO0PPj3Unqyvv59rczf6UiGcb9Z8QxZVcqKNwv/g0WNdWwsw==}
+-
+   webidl-conversions@3.0.1:
+     resolution: {integrity: sha512-2JAn3z8AR6rjK8Sm8orRC0h/bcl/DqL7tRPdGZ4I1CjdF+EaMLmYxBHyXuKL849eucPFhvBoxMsflfOb8kxaeQ==}
+ 
+@@ -6555,14 +6074,6 @@ packages:
+       webpack-cli:
+         optional: true
+ 
+-  websocket-driver@0.7.4:
+-    resolution: {integrity: sha512-b17KeDIQVjvb0ssuSDF2cYXSg2iztliJ4B9WdsuB6J952qCPKmnVq4DyW5motImXHDC1cBT/1UezrJVsKw5zjg==}
+-    engines: {node: '>=0.8.0'}
+-
+-  websocket-extensions@0.1.4:
+-    resolution: {integrity: sha512-OqedPIGOfsDlo31UNwYbCFMSaO9m9G/0faIHj5/dZFDMFqPTcx6UwqyOy3COEaEOg/9VsGIpdqn62W5KhoKSpg==}
+-    engines: {node: '>=0.8.0'}
+-
+   webworkify@1.5.0:
+     resolution: {integrity: sha512-AMcUeyXAhbACL8S2hqqdqOLqvJ8ylmIbNwUIqQujRSouf4+eUFaXbG6F1Rbu+srlJMmxQWsiU7mOJi0nMBfM1g==}
+ 
+@@ -6582,9 +6093,6 @@ packages:
+   whatwg-url@5.0.0:
+     resolution: {integrity: sha512-saE57nupxk6v3HY35+jzBwYa0rKSy0XR8JSxZPwgLr7ys0IBzhGviA1/TUGJLmSVqs8pb9AnvICXEuOHLprYTw==}
+ 
+-  whatwg-url@7.1.0:
+-    resolution: {integrity: sha512-WUu7Rg1DroM7oQvGWfOiAK21n74Gg+T4elXEQYkOhtyLeWiJFoOGLXPKI/9gzIie9CtwVLm8wtw6YJdKyxSjeg==}
+-
+   whatwg-url@8.7.0:
+     resolution: {integrity: sha512-gAojqb/m9Q8a5IV96E3fHJM70AzCkgt4uXYX2O7EmuyOnLrViCQlsEBmF9UQIu3/aeAIp2U17rtbpZWNntQqdg==}
+     engines: {node: '>=10'}
+@@ -6624,55 +6132,6 @@ packages:
+     resolution: {integrity: sha512-BN22B5eaMMI9UMtjrGd5g5eCYPpCPDUy0FJXbYsaT5zYxjFOckS53SQDE3pWkVoWpHXVb3BrYcEN4Twa55B5cA==}
+     engines: {node: '>=0.10.0'}
+ 
+-  workbox-background-sync@7.3.0:
+-    resolution: {integrity: sha512-PCSk3eK7Mxeuyatb22pcSx9dlgWNv3+M8PqPaYDokks8Y5/FX4soaOqj3yhAZr5k6Q5JWTOMYgaJBpbw11G9Eg==}
+-
+-  workbox-broadcast-update@7.3.0:
+-    resolution: {integrity: sha512-T9/F5VEdJVhwmrIAE+E/kq5at2OY6+OXXgOWQevnubal6sO92Gjo24v6dCVwQiclAF5NS3hlmsifRrpQzZCdUA==}
+-
+-  workbox-build@7.3.0:
+-    resolution: {integrity: sha512-JGL6vZTPlxnlqZRhR/K/msqg3wKP+m0wfEUVosK7gsYzSgeIxvZLi1ViJJzVL7CEeI8r7rGFV973RiEqkP3lWQ==}
+-    engines: {node: '>=16.0.0'}
+-
+-  workbox-cacheable-response@7.3.0:
+-    resolution: {integrity: sha512-eAFERIg6J2LuyELhLlmeRcJFa5e16Mj8kL2yCDbhWE+HUun9skRQrGIFVUagqWj4DMaaPSMWfAolM7XZZxNmxA==}
+-
+-  workbox-core@7.3.0:
+-    resolution: {integrity: sha512-Z+mYrErfh4t3zi7NVTvOuACB0A/jA3bgxUN3PwtAVHvfEsZxV9Iju580VEETug3zYJRc0Dmii/aixI/Uxj8fmw==}
+-
+-  workbox-expiration@7.3.0:
+-    resolution: {integrity: sha512-lpnSSLp2BM+K6bgFCWc5bS1LR5pAwDWbcKt1iL87/eTSJRdLdAwGQznZE+1czLgn/X05YChsrEegTNxjM067vQ==}
+-
+-  workbox-google-analytics@7.3.0:
+-    resolution: {integrity: sha512-ii/tSfFdhjLHZ2BrYgFNTrb/yk04pw2hasgbM70jpZfLk0vdJAXgaiMAWsoE+wfJDNWoZmBYY0hMVI0v5wWDbg==}
+-
+-  workbox-navigation-preload@7.3.0:
+-    resolution: {integrity: sha512-fTJzogmFaTv4bShZ6aA7Bfj4Cewaq5rp30qcxl2iYM45YD79rKIhvzNHiFj1P+u5ZZldroqhASXwwoyusnr2cg==}
+-
+-  workbox-precaching@7.3.0:
+-    resolution: {integrity: sha512-ckp/3t0msgXclVAYaNndAGeAoWQUv7Rwc4fdhWL69CCAb2UHo3Cef0KIUctqfQj1p8h6aGyz3w8Cy3Ihq9OmIw==}
+-
+-  workbox-range-requests@7.3.0:
+-    resolution: {integrity: sha512-EyFmM1KpDzzAouNF3+EWa15yDEenwxoeXu9bgxOEYnFfCxns7eAxA9WSSaVd8kujFFt3eIbShNqa4hLQNFvmVQ==}
+-
+-  workbox-recipes@7.3.0:
+-    resolution: {integrity: sha512-BJro/MpuW35I/zjZQBcoxsctgeB+kyb2JAP5EB3EYzePg8wDGoQuUdyYQS+CheTb+GhqJeWmVs3QxLI8EBP1sg==}
+-
+-  workbox-routing@7.3.0:
+-    resolution: {integrity: sha512-ZUlysUVn5ZUzMOmQN3bqu+gK98vNfgX/gSTZ127izJg/pMMy4LryAthnYtjuqcjkN4HEAx1mdgxNiKJMZQM76A==}
+-
+-  workbox-strategies@7.3.0:
+-    resolution: {integrity: sha512-tmZydug+qzDFATwX7QiEL5Hdf7FrkhjaF9db1CbB39sDmEZJg3l9ayDvPxy8Y18C3Y66Nrr9kkN1f/RlkDgllg==}
+-
+-  workbox-streams@7.3.0:
+-    resolution: {integrity: sha512-SZnXucyg8x2Y61VGtDjKPO5EgPUG5NDn/v86WYHX+9ZqvAsGOytP0Jxp1bl663YUuMoXSAtsGLL+byHzEuMRpw==}
+-
+-  workbox-sw@7.3.0:
+-    resolution: {integrity: sha512-aCUyoAZU9IZtH05mn0ACUpyHzPs0lMeJimAYkQkBsOWiqaJLgusfDCR+yllkPkFRxWpZKF8vSvgHYeG7LwhlmA==}
+-
+-  workbox-window@7.3.0:
+-    resolution: {integrity: sha512-qW8PDy16OV1UBaUNGlTVcepzrlzyzNW/ZJvFQQs2j2TzGsg6IKjcpZC1RSquqQnTOafl5pCj5bGfAHlCjOOjdA==}
+-
+   wrap-ansi@6.2.0:
+     resolution: {integrity: sha512-r6lPcBGxZXlIcymEu7InxDMhdW0KDxpLgoFLcguasxCaJ/SOIZwINatK9KY/tf+ZrlywOKU0UDj3ATXUBfxJXA==}
+     engines: {node: '>=8'}
+@@ -6739,10 +6198,6 @@ packages:
+     resolution: {integrity: sha512-TEU+nJVUUnA4CYJFLvK5X9AOeH4KvDvhIfm0vV1GaQRtchnG0hgK5p8hw/xjv8cunWYCsiPCSDzObPyhEwq3KQ==}
+     engines: {node: '>=0.4.0'}
+ 
+-  y18n@5.0.8:
+-    resolution: {integrity: sha512-0pfFzegeDWJHJIAmTLRP2DwHjdF5s7jo9tuztdQxAhINCdvS+3nGINqPd00AphqJR/0LhANUS6/+7SCb98YOfA==}
+-    engines: {node: '>=10'}
+-
+   yallist@3.1.1:
+     resolution: {integrity: sha512-a4UGQaWPH59mOXUYnAG2ewncQS4i4F43Tv3JoAM+s2VDAmS9NsK8GpDMLrCHPksFT7h3K6TOoUNn2pb7RoXx4g==}
+ 
+@@ -6753,14 +6208,6 @@ packages:
+     resolution: {integrity: sha512-r3vXyErRCYJ7wg28yvBY5VSoAF8ZvlcW9/BwUzEtUsjvX/DKs24dIkuwjtuprwJJHsbyUbLApepYTR1BN4uHrg==}
+     engines: {node: '>= 6'}
+ 
+-  yargs-parser@21.1.1:
+-    resolution: {integrity: sha512-tVpsJW7DdjecAiFpbIB1e3qxIQsE6NoPc5/eTdrbbIC4h0LVsWhnoa3g+m2HclBIujHzsxZ4VJVA+GUuc2/LBw==}
+-    engines: {node: '>=12'}
+-
+-  yargs@17.7.2:
+-    resolution: {integrity: sha512-7dSzzRQ++CKnNI/krKnYRV7JKKPUXMEh61soaHKg9mrWEhzFWhFnxPxGl+69cD1Ou63C13NUPCnmIcrvqCuM6w==}
+-    engines: {node: '>=12'}
+-
+   yauzl@2.10.0:
+     resolution: {integrity: sha512-p4a9I6X6nu6IhoGmBqAcbJy1mlC4j27vEPZX9F4L4/vZT3Lyq1VkFHw/V/PUcB9Buo+DG3iHkT0x3Qya58zc3g==}
+ 
+@@ -6788,13 +6235,6 @@ snapshots:
+       '@jridgewell/gen-mapping': 0.3.8
+       '@jridgewell/trace-mapping': 0.3.25
+ 
+-  '@apideck/better-ajv-errors@0.3.6(ajv@8.17.1)':
+-    dependencies:
+-      ajv: 8.17.1
+-      json-schema: 0.4.0
+-      jsonpointer: 5.0.1
+-      leven: 3.1.0
+-
+   '@babel/code-frame@7.12.11':
+     dependencies:
+       '@babel/highlight': 7.25.9
+@@ -7851,324 +7291,6 @@ snapshots:
+ 
+   '@excalidraw/random-username@1.1.0': {}
+ 
+-  '@firebase/analytics-compat@0.2.17(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/analytics': 0.10.11(@firebase/app@0.11.1)
+-      '@firebase/analytics-types': 0.8.3
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/component': 0.6.12
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-
+-  '@firebase/analytics-types@0.8.3': {}
+-
+-  '@firebase/analytics@0.10.11(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/installations': 0.6.12(@firebase/app@0.11.1)
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/app-check-compat@0.3.18(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app-check': 0.8.11(@firebase/app@0.11.1)
+-      '@firebase/app-check-types': 0.5.3
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-
+-  '@firebase/app-check-interop-types@0.3.3': {}
+-
+-  '@firebase/app-check-types@0.5.3': {}
+-
+-  '@firebase/app-check@0.8.11(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/app-compat@0.2.50':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/app-types@0.9.3': {}
+-
+-  '@firebase/app@0.11.1':
+-    dependencies:
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      idb: 7.1.1
+-      tslib: 2.8.1
+-
+-  '@firebase/auth-compat@0.5.18(@firebase/app-compat@0.2.50)(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/auth': 1.9.0(@firebase/app@0.11.1)
+-      '@firebase/auth-types': 0.13.0(@firebase/app-types@0.9.3)(@firebase/util@1.10.3)
+-      '@firebase/component': 0.6.12
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-      - '@firebase/app-types'
+-      - '@react-native-async-storage/async-storage'
+-
+-  '@firebase/auth-interop-types@0.2.4': {}
+-
+-  '@firebase/auth-types@0.13.0(@firebase/app-types@0.9.3)(@firebase/util@1.10.3)':
+-    dependencies:
+-      '@firebase/app-types': 0.9.3
+-      '@firebase/util': 1.10.3
+-
+-  '@firebase/auth@1.9.0(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/component@0.6.12':
+-    dependencies:
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/data-connect@0.3.0(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/auth-interop-types': 0.2.4
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/database-compat@2.0.3':
+-    dependencies:
+-      '@firebase/component': 0.6.12
+-      '@firebase/database': 1.0.12
+-      '@firebase/database-types': 1.0.8
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/database-types@1.0.8':
+-    dependencies:
+-      '@firebase/app-types': 0.9.3
+-      '@firebase/util': 1.10.3
+-
+-  '@firebase/database@1.0.12':
+-    dependencies:
+-      '@firebase/app-check-interop-types': 0.3.3
+-      '@firebase/auth-interop-types': 0.2.4
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      faye-websocket: 0.11.4
+-      tslib: 2.8.1
+-
+-  '@firebase/firestore-compat@0.3.43(@firebase/app-compat@0.2.50)(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/component': 0.6.12
+-      '@firebase/firestore': 4.7.8(@firebase/app@0.11.1)
+-      '@firebase/firestore-types': 3.0.3(@firebase/app-types@0.9.3)(@firebase/util@1.10.3)
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-      - '@firebase/app-types'
+-
+-  '@firebase/firestore-types@3.0.3(@firebase/app-types@0.9.3)(@firebase/util@1.10.3)':
+-    dependencies:
+-      '@firebase/app-types': 0.9.3
+-      '@firebase/util': 1.10.3
+-
+-  '@firebase/firestore@4.7.8(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      '@firebase/webchannel-wrapper': 1.0.3
+-      '@grpc/grpc-js': 1.9.15
+-      '@grpc/proto-loader': 0.7.13
+-      tslib: 2.8.1
+-
+-  '@firebase/functions-compat@0.3.19(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/component': 0.6.12
+-      '@firebase/functions': 0.12.2(@firebase/app@0.11.1)
+-      '@firebase/functions-types': 0.6.3
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-
+-  '@firebase/functions-types@0.6.3': {}
+-
+-  '@firebase/functions@0.12.2(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/app-check-interop-types': 0.3.3
+-      '@firebase/auth-interop-types': 0.2.4
+-      '@firebase/component': 0.6.12
+-      '@firebase/messaging-interop-types': 0.2.3
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/installations-compat@0.2.12(@firebase/app-compat@0.2.50)(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/component': 0.6.12
+-      '@firebase/installations': 0.6.12(@firebase/app@0.11.1)
+-      '@firebase/installations-types': 0.5.3(@firebase/app-types@0.9.3)
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-      - '@firebase/app-types'
+-
+-  '@firebase/installations-types@0.5.3(@firebase/app-types@0.9.3)':
+-    dependencies:
+-      '@firebase/app-types': 0.9.3
+-
+-  '@firebase/installations@0.6.12(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/util': 1.10.3
+-      idb: 7.1.1
+-      tslib: 2.8.1
+-
+-  '@firebase/logger@0.4.4':
+-    dependencies:
+-      tslib: 2.8.1
+-
+-  '@firebase/messaging-compat@0.2.16(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/component': 0.6.12
+-      '@firebase/messaging': 0.12.16(@firebase/app@0.11.1)
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-
+-  '@firebase/messaging-interop-types@0.2.3': {}
+-
+-  '@firebase/messaging@0.12.16(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/installations': 0.6.12(@firebase/app@0.11.1)
+-      '@firebase/messaging-interop-types': 0.2.3
+-      '@firebase/util': 1.10.3
+-      idb: 7.1.1
+-      tslib: 2.8.1
+-
+-  '@firebase/performance-compat@0.2.13(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/performance': 0.7.0(@firebase/app@0.11.1)
+-      '@firebase/performance-types': 0.2.3
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-
+-  '@firebase/performance-types@0.2.3': {}
+-
+-  '@firebase/performance@0.7.0(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/installations': 0.6.12(@firebase/app@0.11.1)
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-      web-vitals: 4.2.4
+-
+-  '@firebase/remote-config-compat@0.2.12(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/remote-config': 0.5.0(@firebase/app@0.11.1)
+-      '@firebase/remote-config-types': 0.4.0
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-
+-  '@firebase/remote-config-types@0.4.0': {}
+-
+-  '@firebase/remote-config@0.5.0(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/installations': 0.6.12(@firebase/app@0.11.1)
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/storage-compat@0.3.16(@firebase/app-compat@0.2.50)(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/component': 0.6.12
+-      '@firebase/storage': 0.13.6(@firebase/app@0.11.1)
+-      '@firebase/storage-types': 0.8.3(@firebase/app-types@0.9.3)(@firebase/util@1.10.3)
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-    transitivePeerDependencies:
+-      - '@firebase/app'
+-      - '@firebase/app-types'
+-
+-  '@firebase/storage-types@0.8.3(@firebase/app-types@0.9.3)(@firebase/util@1.10.3)':
+-    dependencies:
+-      '@firebase/app-types': 0.9.3
+-      '@firebase/util': 1.10.3
+-
+-  '@firebase/storage@0.13.6(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/component': 0.6.12
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/util@1.10.3':
+-    dependencies:
+-      tslib: 2.8.1
+-
+-  '@firebase/vertexai@1.0.4(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)':
+-    dependencies:
+-      '@firebase/app': 0.11.1
+-      '@firebase/app-check-interop-types': 0.3.3
+-      '@firebase/app-types': 0.9.3
+-      '@firebase/component': 0.6.12
+-      '@firebase/logger': 0.4.4
+-      '@firebase/util': 1.10.3
+-      tslib: 2.8.1
+-
+-  '@firebase/webchannel-wrapper@1.0.3': {}
+-
+   '@floating-ui/core@1.6.9':
+     dependencies:
+       '@floating-ui/utils': 0.2.9
+@@ -8186,18 +7308,6 @@ snapshots:
+ 
+   '@floating-ui/utils@0.2.9': {}
+ 
+-  '@grpc/grpc-js@1.9.15':
+-    dependencies:
+-      '@grpc/proto-loader': 0.7.13
+-      '@types/node': 20.17.22
+-
+-  '@grpc/proto-loader@0.7.13':
+-    dependencies:
+-      lodash.camelcase: 4.3.0
+-      long: 5.3.1
+-      protobufjs: 7.4.0
+-      yargs: 17.7.2
+-
+   '@humanwhocodes/config-array@0.5.0(supports-color@9.4.0)':
+     dependencies:
+       '@humanwhocodes/object-schema': 1.2.1
+@@ -8290,6 +7400,8 @@ snapshots:
+     dependencies:
+       eslint-scope: 5.1.1
+ 
++  '@noble/ciphers@1.3.0': {}
++
+   '@nodelib/fs.scandir@2.1.5':
+     dependencies:
+       '@nodelib/fs.stat': 2.0.5
+@@ -8368,29 +7480,6 @@ snapshots:
+ 
+   '@polka/url@1.0.0-next.28': {}
+ 
+-  '@protobufjs/aspromise@1.1.2': {}
+-
+-  '@protobufjs/base64@1.1.2': {}
+-
+-  '@protobufjs/codegen@2.0.4': {}
+-
+-  '@protobufjs/eventemitter@1.1.0': {}
+-
+-  '@protobufjs/fetch@1.1.0':
+-    dependencies:
+-      '@protobufjs/aspromise': 1.1.2
+-      '@protobufjs/inquire': 1.1.0
+-
+-  '@protobufjs/float@1.0.2': {}
+-
+-  '@protobufjs/inquire@1.1.0': {}
+-
+-  '@protobufjs/path@1.1.2': {}
+-
+-  '@protobufjs/pool@1.1.0': {}
+-
+-  '@protobufjs/utf8@1.1.0': {}
+-
+   '@radix-ui/number@1.1.1': {}
+ 
+   '@radix-ui/primitive@1.1.3': {}
+@@ -9138,58 +8227,18 @@ snapshots:
+ 
+   '@radix-ui/rect@1.1.1': {}
+ 
+-  '@rollup/plugin-babel@5.3.1(@babel/core@7.26.9(supports-color@9.4.0))(rollup@2.79.2)(supports-color@9.4.0)':
+-    dependencies:
+-      '@babel/core': 7.26.9(supports-color@9.4.0)
+-      '@babel/helper-module-imports': 7.25.9(supports-color@9.4.0)
+-      '@rollup/pluginutils': 3.1.0(rollup@2.79.2)
+-      rollup: 2.79.2
+-    transitivePeerDependencies:
+-      - supports-color
+-
+-  '@rollup/plugin-node-resolve@15.3.1(rollup@2.79.2)':
+-    dependencies:
+-      '@rollup/pluginutils': 5.1.4(rollup@2.79.2)
+-      '@types/resolve': 1.20.2
+-      deepmerge: 4.3.1
+-      is-module: 1.0.0
+-      resolve: 1.22.10
+-    optionalDependencies:
+-      rollup: 2.79.2
+-
+-  '@rollup/plugin-replace@2.4.2(rollup@2.79.2)':
+-    dependencies:
+-      '@rollup/pluginutils': 3.1.0(rollup@2.79.2)
+-      magic-string: 0.25.9
+-      rollup: 2.79.2
+-
+-  '@rollup/plugin-terser@0.4.4(rollup@2.79.2)':
+-    dependencies:
+-      serialize-javascript: 6.0.2
+-      smob: 1.5.0
+-      terser: 5.39.0
+-    optionalDependencies:
+-      rollup: 2.79.2
+-
+-  '@rollup/pluginutils@3.1.0(rollup@2.79.2)':
+-    dependencies:
+-      '@types/estree': 0.0.39
+-      estree-walker: 1.0.1
+-      picomatch: 2.3.1
+-      rollup: 2.79.2
+-
+   '@rollup/pluginutils@4.2.1':
+     dependencies:
+       estree-walker: 2.0.2
+       picomatch: 2.3.1
+ 
+-  '@rollup/pluginutils@5.1.4(rollup@2.79.2)':
++  '@rollup/pluginutils@5.1.4(rollup@4.34.9)':
+     dependencies:
+       '@types/estree': 1.0.6
+       estree-walker: 2.0.2
+       picomatch: 4.0.2
+     optionalDependencies:
+-      rollup: 2.79.2
++      rollup: 4.34.9
+ 
+   '@rollup/rollup-android-arm-eabi@4.34.9':
+     optional: true
+@@ -9332,13 +8381,6 @@ snapshots:
+ 
+   '@socket.io/component-emitter@3.1.2': {}
+ 
+-  '@surma/rollup-plugin-off-main-thread@2.2.3':
+-    dependencies:
+-      ejs: 3.1.10
+-      json5: 2.2.3
+-      magic-string: 0.25.9
+-      string.prototype.matchall: 4.0.12
+-
+   '@svgr/babel-plugin-add-jsx-attribute@8.0.0(@babel/core@7.26.9(supports-color@9.4.0))':
+     dependencies:
+       '@babel/core': 7.26.9(supports-color@9.4.0)
+@@ -9460,8 +8502,6 @@ snapshots:
+       '@types/estree': 1.0.6
+       '@types/json-schema': 7.0.15
+ 
+-  '@types/estree@0.0.39': {}
+-
+   '@types/estree@1.0.6': {}
+ 
+   '@types/jest@27.4.0':
+@@ -9507,8 +8547,6 @@ snapshots:
+ 
+   '@types/resize-observer-browser@0.1.7': {}
+ 
+-  '@types/resolve@1.20.2': {}
+-
+   '@types/semver@7.5.8': {}
+ 
+   '@types/socket.io-client@3.0.0(supports-color@9.4.0)':
+@@ -9521,8 +8559,6 @@ snapshots:
+ 
+   '@types/tinycolor2@1.4.6': {}
+ 
+-  '@types/trusted-types@2.0.7': {}
+-
+   '@types/yauzl@2.10.3':
+     dependencies:
+       '@types/node': 20.17.22
+@@ -9968,8 +9004,6 @@ snapshots:
+ 
+   asynckit@0.4.0: {}
+ 
+-  at-least-node@1.0.0: {}
+-
+   autoprefixer@10.4.7(postcss@8.5.3):
+     dependencies:
+       browserslist: 4.24.4
+@@ -10223,12 +9257,6 @@ snapshots:
+ 
+   client-only@0.0.1: {}
+ 
+-  cliui@8.0.1:
+-    dependencies:
+-      string-width: 4.2.3
+-      strip-ansi: 6.0.1
+-      wrap-ansi: 7.0.0
+-
+   clsx@1.1.1: {}
+ 
+   color-convert@1.9.3:
+@@ -10255,8 +9283,6 @@ snapshots:
+ 
+   commander@9.5.0: {}
+ 
+-  common-tags@1.8.2: {}
+-
+   concat-map@0.0.1: {}
+ 
+   confusing-browser-globals@1.0.11: {}
+@@ -10312,8 +9338,6 @@ snapshots:
+       shebang-command: 2.0.0
+       which: 2.0.2
+ 
+-  crypto-random-string@2.0.0: {}
+-
+   css-select@4.3.0:
+     dependencies:
+       boolbase: 1.0.0
+@@ -10394,8 +9418,6 @@ snapshots:
+ 
+   deep-is@0.1.4: {}
+ 
+-  deepmerge@4.3.1: {}
+-
+   define-data-property@1.1.4:
+     dependencies:
+       es-define-property: 1.0.1
+@@ -10977,8 +9999,6 @@ snapshots:
+ 
+   estraverse@5.3.0: {}
+ 
+-  estree-walker@1.0.1: {}
+-
+   estree-walker@2.0.2: {}
+ 
+   estree-walker@3.0.3:
+@@ -11041,18 +10061,10 @@ snapshots:
+     dependencies:
+       reusify: 1.1.0
+ 
+-  faye-websocket@0.11.4:
+-    dependencies:
+-      websocket-driver: 0.7.4
+-
+   fd-slicer@1.1.0:
+     dependencies:
+       pend: 1.2.0
+ 
+-  fdir@6.4.3(picomatch@4.0.2):
+-    optionalDependencies:
+-      picomatch: 4.0.2
+-
+   fflate@0.8.2: {}
+ 
+   file-entry-cache@6.0.1:
+@@ -11074,39 +10086,6 @@ snapshots:
+       locate-path: 5.0.0
+       path-exists: 4.0.0
+ 
+-  firebase@11.3.1:
+-    dependencies:
+-      '@firebase/analytics': 0.10.11(@firebase/app@0.11.1)
+-      '@firebase/analytics-compat': 0.2.17(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)
+-      '@firebase/app': 0.11.1
+-      '@firebase/app-check': 0.8.11(@firebase/app@0.11.1)
+-      '@firebase/app-check-compat': 0.3.18(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)
+-      '@firebase/app-compat': 0.2.50
+-      '@firebase/app-types': 0.9.3
+-      '@firebase/auth': 1.9.0(@firebase/app@0.11.1)
+-      '@firebase/auth-compat': 0.5.18(@firebase/app-compat@0.2.50)(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)
+-      '@firebase/data-connect': 0.3.0(@firebase/app@0.11.1)
+-      '@firebase/database': 1.0.12
+-      '@firebase/database-compat': 2.0.3
+-      '@firebase/firestore': 4.7.8(@firebase/app@0.11.1)
+-      '@firebase/firestore-compat': 0.3.43(@firebase/app-compat@0.2.50)(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)
+-      '@firebase/functions': 0.12.2(@firebase/app@0.11.1)
+-      '@firebase/functions-compat': 0.3.19(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)
+-      '@firebase/installations': 0.6.12(@firebase/app@0.11.1)
+-      '@firebase/installations-compat': 0.2.12(@firebase/app-compat@0.2.50)(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)
+-      '@firebase/messaging': 0.12.16(@firebase/app@0.11.1)
+-      '@firebase/messaging-compat': 0.2.16(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)
+-      '@firebase/performance': 0.7.0(@firebase/app@0.11.1)
+-      '@firebase/performance-compat': 0.2.13(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)
+-      '@firebase/remote-config': 0.5.0(@firebase/app@0.11.1)
+-      '@firebase/remote-config-compat': 0.2.12(@firebase/app-compat@0.2.50)(@firebase/app@0.11.1)
+-      '@firebase/storage': 0.13.6(@firebase/app@0.11.1)
+-      '@firebase/storage-compat': 0.3.16(@firebase/app-compat@0.2.50)(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)
+-      '@firebase/util': 1.10.3
+-      '@firebase/vertexai': 1.0.4(@firebase/app-types@0.9.3)(@firebase/app@0.11.1)
+-    transitivePeerDependencies:
+-      - '@react-native-async-storage/async-storage'
+-
+   flat-cache@3.2.0:
+     dependencies:
+       flatted: 3.3.3
+@@ -11155,13 +10134,6 @@ snapshots:
+       jsonfile: 6.1.0
+       universalify: 2.0.1
+ 
+-  fs-extra@9.1.0:
+-    dependencies:
+-      at-least-node: 1.0.0
+-      graceful-fs: 4.2.11
+-      jsonfile: 6.1.0
+-      universalify: 2.0.1
+-
+   fs.realpath@1.0.0: {}
+ 
+   fsevents@2.3.2:
+@@ -11189,8 +10161,6 @@ snapshots:
+ 
+   gensync@1.0.0-beta.2: {}
+ 
+-  get-caller-file@2.0.5: {}
+-
+   get-func-name@2.0.2: {}
+ 
+   get-intrinsic@1.3.0:
+@@ -11208,8 +10178,6 @@ snapshots:
+ 
+   get-nonce@1.0.1: {}
+ 
+-  get-own-enumerable-property-symbols@3.0.2: {}
+-
+   get-proto@1.0.1:
+     dependencies:
+       dunder-proto: 1.0.1
+@@ -11325,8 +10293,6 @@ snapshots:
+       relateurl: 0.2.7
+       terser: 5.39.0
+ 
+-  http-parser-js@0.5.9: {}
+-
+   http-proxy-agent@5.0.0(supports-color@9.4.0):
+     dependencies:
+       '@tootallnate/once': 2.0.0
+@@ -11385,8 +10351,6 @@ snapshots:
+     dependencies:
+       safari-14-idb-fix: 3.0.0
+ 
+-  idb@7.1.1: {}
+-
+   ieee754@1.2.1: {}
+ 
+   ignore@4.0.6: {}
+@@ -11492,8 +10456,6 @@ snapshots:
+ 
+   is-map@2.0.3: {}
+ 
+-  is-module@1.0.0: {}
+-
+   is-number-object@1.1.1:
+     dependencies:
+       call-bound: 1.0.3
+@@ -11501,8 +10463,6 @@ snapshots:
+ 
+   is-number@7.0.0: {}
+ 
+-  is-obj@1.0.1: {}
+-
+   is-potential-custom-element-name@1.0.1: {}
+ 
+   is-regex@1.2.1:
+@@ -11512,8 +10472,6 @@ snapshots:
+       has-tostringtag: 1.0.2
+       hasown: 2.0.2
+ 
+-  is-regexp@1.0.0: {}
+-
+   is-set@2.0.3: {}
+ 
+   is-shared-array-buffer@1.0.4:
+@@ -11689,8 +10647,6 @@ snapshots:
+ 
+   json-schema-traverse@1.0.0: {}
+ 
+-  json-schema@0.4.0: {}
+-
+   json-stable-stringify-without-jsonify@1.0.1: {}
+ 
+   json5@1.0.2:
+@@ -11705,8 +10661,6 @@ snapshots:
+     optionalDependencies:
+       graceful-fs: 4.2.11
+ 
+-  jsonpointer@5.0.1: {}
+-
+   jsx-ast-utils@3.3.5:
+     dependencies:
+       array-includes: 3.1.8
+@@ -11724,8 +10678,6 @@ snapshots:
+     dependencies:
+       language-subtag-registry: 0.3.23
+ 
+-  leven@3.1.0: {}
+-
+   levn@0.4.1:
+     dependencies:
+       prelude-ls: 1.2.1
+@@ -11775,14 +10727,10 @@ snapshots:
+     dependencies:
+       p-locate: 4.1.0
+ 
+-  lodash.camelcase@4.3.0: {}
+-
+   lodash.debounce@4.0.8: {}
+ 
+   lodash.merge@4.6.2: {}
+ 
+-  lodash.sortby@4.7.0: {}
+-
+   lodash.throttle@4.1.1: {}
+ 
+   lodash.truncate@4.4.2: {}
+@@ -11796,8 +10744,6 @@ snapshots:
+       slice-ansi: 4.0.0
+       wrap-ansi: 6.2.0
+ 
+-  long@5.3.1: {}
+-
+   loose-envify@1.4.0:
+     dependencies:
+       js-tokens: 4.0.0
+@@ -11824,10 +10770,6 @@ snapshots:
+ 
+   lz-string@1.5.0: {}
+ 
+-  magic-string@0.25.9:
+-    dependencies:
+-      sourcemap-codec: 1.4.8
+-
+   magic-string@0.27.0:
+     dependencies:
+       '@jridgewell/sourcemap-codec': 1.5.0
+@@ -12213,10 +11155,6 @@ snapshots:
+ 
+   prettier@2.8.8: {}
+ 
+-  pretty-bytes@5.6.0: {}
+-
+-  pretty-bytes@6.1.1: {}
+-
+   pretty-format@27.5.1:
+     dependencies:
+       ansi-regex: 5.0.1
+@@ -12237,21 +11175,6 @@ snapshots:
+       object-assign: 4.1.1
+       react-is: 16.13.1
+ 
+-  protobufjs@7.4.0:
+-    dependencies:
+-      '@protobufjs/aspromise': 1.1.2
+-      '@protobufjs/base64': 1.1.2
+-      '@protobufjs/codegen': 2.0.4
+-      '@protobufjs/eventemitter': 1.1.0
+-      '@protobufjs/fetch': 1.1.0
+-      '@protobufjs/float': 1.0.2
+-      '@protobufjs/inquire': 1.1.0
+-      '@protobufjs/path': 1.1.2
+-      '@protobufjs/pool': 1.1.0
+-      '@protobufjs/utf8': 1.1.0
+-      '@types/node': 20.17.22
+-      long: 5.3.1
+-
+   proxy-from-env@1.1.0: {}
+ 
+   psl@1.15.0:
+@@ -12479,8 +11402,6 @@ snapshots:
+ 
+   relateurl@0.2.7: {}
+ 
+-  require-directory@2.1.1: {}
+-
+   require-from-string@2.0.2: {}
+ 
+   requires-port@1.0.0: {}
+@@ -12516,10 +11437,6 @@ snapshots:
+     dependencies:
+       glob: 10.4.5
+ 
+-  rollup@2.79.2:
+-    optionalDependencies:
+-      fsevents: 2.3.3
+-
+   rollup@4.34.9:
+     dependencies:
+       '@types/estree': 1.0.6
+@@ -12728,8 +11645,6 @@ snapshots:
+ 
+   sliced@1.0.1: {}
+ 
+-  smob@1.5.0: {}
+-
+   snake-case@3.0.4:
+     dependencies:
+       dot-case: 3.0.4
+@@ -12773,12 +11688,6 @@ snapshots:
+ 
+   source-map@0.6.1: {}
+ 
+-  source-map@0.8.0-beta.0:
+-    dependencies:
+-      whatwg-url: 7.1.0
+-
+-  sourcemap-codec@1.4.8: {}
+-
+   sprintf-js@1.0.3: {}
+ 
+   stackback@0.0.2: {}
+@@ -12857,20 +11766,12 @@ snapshots:
+     dependencies:
+       safe-buffer: 5.2.1
+ 
+-  stringify-object@3.3.0:
+-    dependencies:
+-      get-own-enumerable-property-symbols: 3.0.2
+-      is-obj: 1.0.1
+-      is-regexp: 1.0.0
+-
+   strip-ansi@6.0.1:
+     dependencies:
+       ansi-regex: 5.0.1
+ 
+   strip-bom@3.0.0: {}
+ 
+-  strip-comments@2.0.1: {}
+-
+   strip-final-newline@2.0.0: {}
+ 
+   strip-indent@3.0.0:
+@@ -12934,15 +11835,6 @@ snapshots:
+       inherits: 2.0.4
+       readable-stream: 3.6.2
+ 
+-  temp-dir@2.0.0: {}
+-
+-  tempy@0.6.0:
+-    dependencies:
+-      is-stream: 2.0.1
+-      temp-dir: 2.0.0
+-      type-fest: 0.16.0
+-      unique-string: 2.0.0
+-
+   terser-webpack-plugin@5.3.14(esbuild@0.19.10)(webpack@5.98.0(esbuild@0.19.10)):
+     dependencies:
+       '@jridgewell/trace-mapping': 0.3.25
+@@ -12979,11 +11871,6 @@ snapshots:
+ 
+   tinyexec@0.3.2: {}
+ 
+-  tinyglobby@0.2.12:
+-    dependencies:
+-      fdir: 6.4.3(picomatch@4.0.2)
+-      picomatch: 4.0.2
+-
+   tinypool@1.0.2: {}
+ 
+   tinyrainbow@1.2.0: {}
+@@ -13007,10 +11894,6 @@ snapshots:
+ 
+   tr46@0.0.3: {}
+ 
+-  tr46@1.0.1:
+-    dependencies:
+-      punycode: 2.3.1
+-
+   tr46@2.1.0:
+     dependencies:
+       punycode: 2.3.1
+@@ -13049,8 +11932,6 @@ snapshots:
+ 
+   type-detect@4.1.0: {}
+ 
+-  type-fest@0.16.0: {}
+-
+   type-fest@0.20.2: {}
+ 
+   type-fest@0.21.3: {}
+@@ -13129,16 +12010,10 @@ snapshots:
+     dependencies:
+       qs: 6.14.0
+ 
+-  unique-string@2.0.0:
+-    dependencies:
+-      crypto-random-string: 2.0.0
+-
+   universalify@0.2.0: {}
+ 
+   universalify@2.0.1: {}
+ 
+-  upath@1.2.0: {}
+-
+   update-browserslist-db@1.1.3(browserslist@4.24.4):
+     dependencies:
+       browserslist: 4.24.4
+@@ -13242,22 +12117,11 @@ snapshots:
+       pathe: 0.2.0
+       vite: 5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0)
+ 
+-  vite-plugin-pwa@0.21.1(supports-color@9.4.0)(vite@5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0))(workbox-build@7.3.0(supports-color@9.4.0))(workbox-window@7.3.0):
+-    dependencies:
+-      debug: 4.4.0(supports-color@9.4.0)
+-      pretty-bytes: 6.1.1
+-      tinyglobby: 0.2.12
+-      vite: 5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0)
+-      workbox-build: 7.3.0(supports-color@9.4.0)
+-      workbox-window: 7.3.0
+-    transitivePeerDependencies:
+-      - supports-color
+-
+   vite-plugin-sitemap@0.7.1: {}
+ 
+-  vite-plugin-svgr@4.2.0(rollup@2.79.2)(supports-color@9.4.0)(typescript@5.9.3)(vite@5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0)):
++  vite-plugin-svgr@4.2.0(rollup@4.34.9)(supports-color@9.4.0)(typescript@5.9.3)(vite@5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0)):
+     dependencies:
+-      '@rollup/pluginutils': 5.1.4(rollup@2.79.2)
++      '@rollup/pluginutils': 5.1.4(rollup@4.34.9)
+       '@svgr/core': 8.1.0(supports-color@9.4.0)(typescript@5.9.3)
+       '@svgr/plugin-jsx': 8.1.0(@svgr/core@8.1.0(supports-color@9.4.0)(typescript@5.9.3))(supports-color@9.4.0)
+       vite: 5.4.21(@types/node@22.13.10)(sass@1.85.1)(terser@5.39.0)
+@@ -13357,8 +12221,6 @@ snapshots:
+     dependencies:
+       argparse: 2.0.1
+ 
+-  web-vitals@4.2.4: {}
+-
+   webidl-conversions@3.0.1: {}
+ 
+   webidl-conversions@4.0.2: {}
+@@ -13399,14 +12261,6 @@ snapshots:
+       - esbuild
+       - uglify-js
+ 
+-  websocket-driver@0.7.4:
+-    dependencies:
+-      http-parser-js: 0.5.9
+-      safe-buffer: 5.2.1
+-      websocket-extensions: 0.1.4
+-
+-  websocket-extensions@0.1.4: {}
+-
+   webworkify@1.5.0: {}
+ 
+   whatwg-encoding@2.0.0:
+@@ -13425,12 +12279,6 @@ snapshots:
+       tr46: 0.0.3
+       webidl-conversions: 3.0.1
+ 
+-  whatwg-url@7.1.0:
+-    dependencies:
+-      lodash.sortby: 4.7.0
+-      tr46: 1.0.1
+-      webidl-conversions: 4.0.2
+-
+   whatwg-url@8.7.0:
+     dependencies:
+       lodash: 4.17.21
+@@ -13492,119 +12340,6 @@ snapshots:
+ 
+   word-wrap@1.2.5: {}
+ 
+-  workbox-background-sync@7.3.0:
+-    dependencies:
+-      idb: 7.1.1
+-      workbox-core: 7.3.0
+-
+-  workbox-broadcast-update@7.3.0:
+-    dependencies:
+-      workbox-core: 7.3.0
+-
+-  workbox-build@7.3.0(supports-color@9.4.0):
+-    dependencies:
+-      '@apideck/better-ajv-errors': 0.3.6(ajv@8.17.1)
+-      '@babel/core': 7.26.9(supports-color@9.4.0)
+-      '@babel/preset-env': 7.26.9(@babel/core@7.26.9(supports-color@9.4.0))(supports-color@9.4.0)
+-      '@babel/runtime': 7.26.9
+-      '@rollup/plugin-babel': 5.3.1(@babel/core@7.26.9(supports-color@9.4.0))(rollup@2.79.2)(supports-color@9.4.0)
+-      '@rollup/plugin-node-resolve': 15.3.1(rollup@2.79.2)
+-      '@rollup/plugin-replace': 2.4.2(rollup@2.79.2)
+-      '@rollup/plugin-terser': 0.4.4(rollup@2.79.2)
+-      '@surma/rollup-plugin-off-main-thread': 2.2.3
+-      ajv: 8.17.1
+-      common-tags: 1.8.2
+-      fast-json-stable-stringify: 2.1.0
+-      fs-extra: 9.1.0
+-      glob: 7.2.3
+-      lodash: 4.17.21
+-      pretty-bytes: 5.6.0
+-      rollup: 2.79.2
+-      source-map: 0.8.0-beta.0
+-      stringify-object: 3.3.0
+-      strip-comments: 2.0.1
+-      tempy: 0.6.0
+-      upath: 1.2.0
+-      workbox-background-sync: 7.3.0
+-      workbox-broadcast-update: 7.3.0
+-      workbox-cacheable-response: 7.3.0
+-      workbox-core: 7.3.0
+-      workbox-expiration: 7.3.0
+-      workbox-google-analytics: 7.3.0
+-      workbox-navigation-preload: 7.3.0
+-      workbox-precaching: 7.3.0
+-      workbox-range-requests: 7.3.0
+-      workbox-recipes: 7.3.0
+-      workbox-routing: 7.3.0
+-      workbox-strategies: 7.3.0
+-      workbox-streams: 7.3.0
+-      workbox-sw: 7.3.0
+-      workbox-window: 7.3.0
+-    transitivePeerDependencies:
+-      - '@types/babel__core'
+-      - supports-color
+-
+-  workbox-cacheable-response@7.3.0:
+-    dependencies:
+-      workbox-core: 7.3.0
+-
+-  workbox-core@7.3.0: {}
+-
+-  workbox-expiration@7.3.0:
+-    dependencies:
+-      idb: 7.1.1
+-      workbox-core: 7.3.0
+-
+-  workbox-google-analytics@7.3.0:
+-    dependencies:
+-      workbox-background-sync: 7.3.0
+-      workbox-core: 7.3.0
+-      workbox-routing: 7.3.0
+-      workbox-strategies: 7.3.0
+-
+-  workbox-navigation-preload@7.3.0:
+-    dependencies:
+-      workbox-core: 7.3.0
+-
+-  workbox-precaching@7.3.0:
+-    dependencies:
+-      workbox-core: 7.3.0
+-      workbox-routing: 7.3.0
+-      workbox-strategies: 7.3.0
+-
+-  workbox-range-requests@7.3.0:
+-    dependencies:
+-      workbox-core: 7.3.0
+-
+-  workbox-recipes@7.3.0:
+-    dependencies:
+-      workbox-cacheable-response: 7.3.0
+-      workbox-core: 7.3.0
+-      workbox-expiration: 7.3.0
+-      workbox-precaching: 7.3.0
+-      workbox-routing: 7.3.0
+-      workbox-strategies: 7.3.0
+-
+-  workbox-routing@7.3.0:
+-    dependencies:
+-      workbox-core: 7.3.0
+-
+-  workbox-strategies@7.3.0:
+-    dependencies:
+-      workbox-core: 7.3.0
+-
+-  workbox-streams@7.3.0:
+-    dependencies:
+-      workbox-core: 7.3.0
+-      workbox-routing: 7.3.0
+-
+-  workbox-sw@7.3.0: {}
+-
+-  workbox-window@7.3.0:
+-    dependencies:
+-      '@types/trusted-types': 2.0.7
+-      workbox-core: 7.3.0
+-
+   wrap-ansi@6.2.0:
+     dependencies:
+       ansi-styles: 4.3.0
+@@ -13639,26 +12374,12 @@ snapshots:
+ 
+   xmlhttprequest-ssl@2.1.2: {}
+ 
+-  y18n@5.0.8: {}
+-
+   yallist@3.1.1: {}
+ 
+   yallist@4.0.0: {}
+ 
+   yaml@1.10.2: {}
+ 
+-  yargs-parser@21.1.1: {}
+-
+-  yargs@17.7.2:
+-    dependencies:
+-      cliui: 8.0.1
+-      escalade: 3.2.0
+-      get-caller-file: 2.0.5
+-      require-directory: 2.1.1
+-      string-width: 4.2.3
+-      y18n: 5.0.8
+-      yargs-parser: 21.1.1
+-
+   yauzl@2.10.0:
+     dependencies:
+       buffer-crc32: 0.2.13
+-- 
+2.55.0.windows.3
+

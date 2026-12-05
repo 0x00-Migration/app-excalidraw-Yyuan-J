@@ -1,0 +1,361 @@
+From eb995a13cebd163d3b8d6599211ad3038ed8b54b Mon Sep 17 00:00:00 2001
+From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 11:41:00 +0800
+Subject: [PATCH 4/5] Dopame: open a room or share link in the app (no address
+ bar), and a hook for the app's agent actions
+
+---
+ excalidraw-app/App.tsx                        | 51 ++++++++++
+ excalidraw-app/components/AppMainMenu.tsx     | 10 ++
+ .../components/AppWelcomeScreen.tsx           | 15 ++-
+ excalidraw-app/components/OpenLinkDialog.scss | 19 ++++
+ excalidraw-app/components/OpenLinkDialog.tsx  | 95 +++++++++++++++++++
+ packages/excalidraw/locales/en.json           |  8 ++
+ packages/excalidraw/locales/zh-CN.json        |  8 ++
+ 7 files changed, 205 insertions(+), 1 deletion(-)
+ create mode 100644 excalidraw-app/components/OpenLinkDialog.scss
+ create mode 100644 excalidraw-app/components/OpenLinkDialog.tsx
+
+diff --git a/excalidraw-app/App.tsx b/excalidraw-app/App.tsx
+index e787b11..96be695 100644
+--- a/excalidraw-app/App.tsx
++++ b/excalidraw-app/App.tsx
+@@ -8,6 +8,7 @@ import {
+   useEditorInterface,
+   ExcalidrawAPIProvider,
+   useExcalidrawAPI,
++  convertToExcalidrawElements,
+ } from "@excalidraw/excalidraw";
+ import { trackEvent } from "@excalidraw/excalidraw/analytics";
+ import { getDefaultAppState } from "@excalidraw/excalidraw/appState";
+@@ -95,6 +96,7 @@ import {
+ import { APP_ROUTES } from "./app_routes";
+ import Collab, {
+   collabAPIAtom,
++  collabStopConfirmAtom,
+   isCollaboratingAtom,
+   isOfflineAtom,
+   userToFollowAtom,
+@@ -133,6 +135,7 @@ import { isBrowserStorageStateNewer } from "./data/tabSync";
+ import { ShareDialog, shareDialogStateAtom } from "./share/ShareDialog";
+ import CollabError, { collabErrorIndicatorAtom } from "./collab/CollabError";
+ import { StopCollabDialog } from "./collab/StopCollabDialog";
++import { OpenLinkDialog, linkHash } from "./components/OpenLinkDialog";
+ import { useHandleAppTheme } from "./useHandleAppTheme";
+ import { getPreferredLanguage } from "./app-language/language-detector";
+ import { useAppLangCode } from "./app-language/language-state";
+@@ -817,6 +820,53 @@ const ExcalidrawWrapper = () => {
+     }
+   };
+ 
++  // Dopame OS: what the app's actions for the system agent (actions.js of the Dopame app)
++  // and its tests use: the editor's own API, the collaboration API, and the two things
++  // this file adds on top of them, a share link and opening a link.
++  useEffect(() => {
++    if (!excalidrawAPI) {
++      return;
++    }
++    (window as any).excalidrawDopame = {
++      api: excalidrawAPI,
++      collab: () => collabAPI,
++      convertToExcalidrawElements,
++      // Stop the session and keep the drawing, answering the dialog that asks first.
++      stopCollaboration: async () => {
++        const stopped = collabAPI?.stopCollaboration(true);
++        appJotaiStore.get(collabStopConfirmAtom)?.resolve(true);
++        appJotaiStore.set(collabStopConfirmAtom, null);
++        await stopped;
++      },
++      createShareLink: async () => {
++        const elements = excalidrawAPI.getSceneElements();
++        if (!elements.length) {
++          throw new Error(t("alerts.cannotExportEmptyCanvas"));
++        }
++        const { url, errorMessage } = await exportToBackend(
++          elements,
++          excalidrawAPI.getAppState(),
++          excalidrawAPI.getFiles(),
++        );
++        if (errorMessage || !url) {
++          throw new Error(errorMessage || "no link");
++        }
++        return url;
++      },
++      openLink: (link: string) => {
++        const hash = linkHash(link);
++        if (!hash) {
++          throw new Error(t("openLink.invalid"));
++        }
++        if (window.location.hash === hash) {
++          window.dispatchEvent(new HashChangeEvent("hashchange"));
++        } else {
++          window.location.hash = hash;
++        }
++        return hash;
++      },
++    };
++  }, [excalidrawAPI, collabAPI]);
+   const renderCustomStats = (
+     elements: readonly NonDeletedExcalidrawElement[],
+     appState: UIAppState,
+@@ -1108,6 +1158,7 @@ const ExcalidrawWrapper = () => {
+         )}
+ 
+         <StopCollabDialog />
++        <OpenLinkDialog />
+         <ShareDialog
+           collabAPI={collabAPI}
+           onExportToBackend={async () => {
+diff --git a/excalidraw-app/components/AppMainMenu.tsx b/excalidraw-app/components/AppMainMenu.tsx
+index 8bfae2d..a5975ea 100644
+--- a/excalidraw-app/components/AppMainMenu.tsx
++++ b/excalidraw-app/components/AppMainMenu.tsx
+@@ -2,6 +2,7 @@ import {
+   loginIcon,
+   ExcalLogo,
+   eyeIcon,
++  LinkIcon,
+ } from "@excalidraw/excalidraw/components/icons";
+ import { useI18n } from "@excalidraw/excalidraw/i18n";
+ import { MainMenu } from "@excalidraw/excalidraw/index";
+@@ -11,10 +12,12 @@ import { isDevEnv } from "@excalidraw/common";
+ 
+ import type { Theme } from "@excalidraw/element/types";
+ 
++import { useSetAtom } from "../app-jotai";
+ import { LanguageList } from "../app-language/LanguageList";
+ import { isExcalidrawPlusSignedUser } from "../app_constants";
+ 
+ import { saveDebugState } from "./DebugCanvas";
++import { openLinkDialogAtom } from "./OpenLinkDialog";
+ 
+ export const AppMainMenu: React.FC<{
+   onCollabDialogOpen: () => any;
+@@ -24,6 +27,7 @@ export const AppMainMenu: React.FC<{
+   refresh: () => void;
+ }> = React.memo((props) => {
+   const { t } = useI18n();
++  const setOpenLinkDialog = useSetAtom(openLinkDialogAtom);
+   return (
+     <MainMenu>
+       <MainMenu.DefaultItems.LoadScene />
+@@ -36,6 +40,12 @@ export const AppMainMenu: React.FC<{
+           onSelect={() => props.onCollabDialogOpen()}
+         />
+       )}
++      {props.isCollabEnabled && (
++        // Dopame OS: the window has no address bar to paste a link into
++        <MainMenu.Item icon={LinkIcon} onSelect={() => setOpenLinkDialog(true)}>
++          {t("openLink.menu")}
++        </MainMenu.Item>
++      )}
+       <MainMenu.DefaultItems.CommandPalette className="highlighted" />
+       <MainMenu.DefaultItems.SearchMenu />
+       <MainMenu.DefaultItems.Help />
+diff --git a/excalidraw-app/components/AppWelcomeScreen.tsx b/excalidraw-app/components/AppWelcomeScreen.tsx
+index a43b742..59a99cc 100644
+--- a/excalidraw-app/components/AppWelcomeScreen.tsx
++++ b/excalidraw-app/components/AppWelcomeScreen.tsx
+@@ -1,16 +1,20 @@
+-import { loginIcon } from "@excalidraw/excalidraw/components/icons";
++import { LinkIcon, loginIcon } from "@excalidraw/excalidraw/components/icons";
+ import { POINTER_EVENTS } from "@excalidraw/common";
+ import { useI18n } from "@excalidraw/excalidraw/i18n";
+ import { WelcomeScreen } from "@excalidraw/excalidraw/index";
+ import React from "react";
+ 
++import { useSetAtom } from "../app-jotai";
+ import { isExcalidrawPlusSignedUser } from "../app_constants";
+ 
++import { openLinkDialogAtom } from "./OpenLinkDialog";
++
+ export const AppWelcomeScreen: React.FC<{
+   onCollabDialogOpen: () => any;
+   isCollabEnabled: boolean;
+ }> = React.memo((props) => {
+   const { t } = useI18n();
++  const setOpenLinkDialog = useSetAtom(openLinkDialogAtom);
+   let headingContent;
+ 
+   if (isExcalidrawPlusSignedUser) {
+@@ -64,6 +68,15 @@ export const AppWelcomeScreen: React.FC<{
+               onSelect={() => props.onCollabDialogOpen()}
+             />
+           )}
++          {props.isCollabEnabled && (
++            <WelcomeScreen.Center.MenuItem
++              onSelect={() => setOpenLinkDialog(true)}
++              shortcut={null}
++              icon={LinkIcon}
++            >
++              {t("openLink.menu")}
++            </WelcomeScreen.Center.MenuItem>
++          )}
+           {!isExcalidrawPlusSignedUser && (
+             <WelcomeScreen.Center.MenuItemLink
+               href={`${
+diff --git a/excalidraw-app/components/OpenLinkDialog.scss b/excalidraw-app/components/OpenLinkDialog.scss
+new file mode 100644
+index 0000000..b7ce37c
+--- /dev/null
++++ b/excalidraw-app/components/OpenLinkDialog.scss
+@@ -0,0 +1,19 @@
++.excalidraw {
++  .OpenLinkDialog {
++    &__description {
++      margin: 0 0 1rem;
++      color: var(--color-gray-60);
++    }
++
++    &__error {
++      margin: 0.5rem 0 0;
++      color: var(--color-danger);
++    }
++
++    &__actions {
++      display: flex;
++      justify-content: flex-end;
++      margin-top: 1.25rem;
++    }
++  }
++}
+diff --git a/excalidraw-app/components/OpenLinkDialog.tsx b/excalidraw-app/components/OpenLinkDialog.tsx
+new file mode 100644
+index 0000000..0c1aafa
+--- /dev/null
++++ b/excalidraw-app/components/OpenLinkDialog.tsx
+@@ -0,0 +1,95 @@
++// Dopame OS: an app window has no address bar, so a room link or a share link someone
++// sends cannot be pasted into one. This dialog takes the link and opens it in the app: it
++// sets the window's #hash, and App.tsx's hashchange handler joins the room (#room=) or
++// loads the shared drawing (#json=), as it does on excalidraw.com.
++import { Dialog } from "@excalidraw/excalidraw/components/Dialog";
++import { FilledButton } from "@excalidraw/excalidraw/components/FilledButton";
++import { TextField } from "@excalidraw/excalidraw/components/TextField";
++import { t } from "@excalidraw/excalidraw/i18n";
++import { useState } from "react";
++
++import { atom, useAtom } from "../app-jotai";
++
++import "./OpenLinkDialog.scss";
++
++export const openLinkDialogAtom = atom(false);
++
++const RE_LINK =
++  /#(room=[a-zA-Z0-9_-]+,[a-zA-Z0-9_-]+|json=[a-zA-Z0-9_-]+,[a-zA-Z0-9_-]+)$/;
++
++// "http://acde.local/#room=<id>,<key>", "https://excalidraw.com/#json=<id>,<key>" or just
++// the "#room=..." part -> "#room=<id>,<key>"; null when it is neither.
++export const linkHash = (text: string) => {
++  const match = text.trim().match(RE_LINK);
++  return match ? `#${match[1]}` : null;
++};
++
++export const OpenLinkDialog = () => {
++  const [isOpen, setOpen] = useAtom(openLinkDialogAtom);
++  const [value, setValue] = useState("");
++  const [error, setError] = useState(false);
++
++  if (!isOpen) {
++    return null;
++  }
++
++  const close = () => {
++    setOpen(false);
++    setValue("");
++    setError(false);
++  };
++
++  const open = () => {
++    const hash = linkHash(value);
++    if (!hash) {
++      setError(true);
++      return;
++    }
++    close();
++    if (window.location.hash === hash) {
++      // the same link again (say, after stopping the session): open it anew
++      window.dispatchEvent(new HashChangeEvent("hashchange"));
++    } else {
++      window.location.hash = hash;
++    }
++  };
++
++  return (
++    <Dialog
++      size="small"
++      onCloseRequest={close}
++      title={t("openLink.title")}
++      className="OpenLinkDialog"
++    >
++      <p className="OpenLinkDialog__description">{t("openLink.description")}</p>
++      <TextField
++        label={t("openLink.label")}
++        placeholder="http://acde.local/#room=…"
++        value={value}
++        onChange={(text) => {
++          setValue(text);
++          setError(false);
++        }}
++        onKeyDown={(event) => {
++          if (event.key === "Enter") {
++            open();
++          }
++        }}
++        selectOnRender
++        fullWidth
++      />
++      {error && (
++        <p className="OpenLinkDialog__error" role="alert">
++          {t("openLink.invalid")}
++        </p>
++      )}
++      <div className="OpenLinkDialog__actions">
++        <FilledButton
++          size="large"
++          label={t("openLink.button")}
++          onClick={open}
++        />
++      </div>
++    </Dialog>
++  );
++};
+diff --git a/packages/excalidraw/locales/en.json b/packages/excalidraw/locales/en.json
+index 7cc8012..f11512d 100644
+--- a/packages/excalidraw/locales/en.json
++++ b/packages/excalidraw/locales/en.json
+@@ -802,5 +802,13 @@
+     "spacebar": "Space",
+     "delete": "Delete",
+     "mmb": "Scroll wheel"
++  },
++  "openLink": {
++    "menu": "Open link…",
++    "title": "Open a link",
++    "description": "Paste the link of a collaboration room or a shareable link someone sent you.",
++    "label": "Link",
++    "button": "Open",
++    "invalid": "This is not an Excalidraw room link or shareable link."
+   }
+ }
+diff --git a/packages/excalidraw/locales/zh-CN.json b/packages/excalidraw/locales/zh-CN.json
+index cd656c0..6b7e591 100644
+--- a/packages/excalidraw/locales/zh-CN.json
++++ b/packages/excalidraw/locales/zh-CN.json
+@@ -796,5 +796,13 @@
+     "excalidrawPlusMcp": "Excalidraw+ MCP",
+     "cli": "Excalidraw CLI",
+     "cliTagline": "为人类与 AI 打造"
++  },
++  "openLink": {
++    "menu": "打开链接…",
++    "title": "打开链接",
++    "description": "粘贴别人发来的协作房间链接或分享链接。",
++    "label": "链接",
++    "button": "打开",
++    "invalid": "这不是 Excalidraw 的房间链接或分享链接。"
+   }
+ }
+-- 
+2.55.0.windows.3
+

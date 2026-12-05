@@ -1,0 +1,199 @@
+From 27bb43fb637e30e0952a82c67337900955ac5280 Mon Sep 17 00:00:00 2001
+From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 11:32:22 +0800
+Subject: [PATCH 1/5] Dopame: AES-GCM with @noble/ciphers (the runtime's
+ crypto.subtle has only digest)
+
+---
+ packages/excalidraw/data/encryption.ts | 134 ++++++++++++++-----------
+ packages/excalidraw/package.json       |   1 +
+ 2 files changed, 75 insertions(+), 60 deletions(-)
+
+diff --git a/packages/excalidraw/data/encryption.ts b/packages/excalidraw/data/encryption.ts
+index eb1706c..9f99a2f 100644
+--- a/packages/excalidraw/data/encryption.ts
++++ b/packages/excalidraw/data/encryption.ts
+@@ -1,80 +1,96 @@
++import { gcm } from "@noble/ciphers/aes.js";
++
+ import { ENCRYPTION_KEY_BITS } from "@excalidraw/common";
+ 
+ import { blobToArrayBuffer } from "./arrayBuffer";
+ 
++// Dopame OS: the page's crypto.subtle has only digest(), no AES-GCM. The same AES-GCM is
++// done in JavaScript with @noble/ciphers, keeping everything else as it was: a 128-bit key
++// written as the `k` of its JWK (22 base64url characters, the form links carry after
++// #room= and #json=), a 12-byte random IV, and the 16-byte tag after the ciphertext as Web
++// Crypto writes it. So links, rooms and stored data stay readable both ways with
++// excalidraw.com.
++
+ export const IV_LENGTH_BYTES = 12;
+ 
++const KEY_BYTES = ENCRYPTION_KEY_BITS / 8;
++
+ export const createIV = (): Uint8Array<ArrayBuffer> => {
+   const arr = new Uint8Array(IV_LENGTH_BYTES);
+   return window.crypto.getRandomValues(arr);
+ };
+ 
++const toBase64Url = (bytes: Uint8Array) => {
++  let binary = "";
++  for (const byte of bytes) {
++    binary += String.fromCharCode(byte);
++  }
++  return btoa(binary)
++    .replace(/\+/g, "-")
++    .replace(/\//g, "_")
++    .replace(/=+$/, "");
++};
++
++const fromBase64Url = (text: string) => {
++  const base64 = text.replace(/-/g, "+").replace(/_/g, "/");
++  const binary = atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
++  const bytes = new Uint8Array(binary.length);
++  for (let i = 0; i < binary.length; i++) {
++    bytes[i] = binary.charCodeAt(i);
++  }
++  return bytes;
++};
++
++const keyBytes = (key: string) => {
++  const bytes = fromBase64Url(key);
++  if (bytes.length !== KEY_BYTES) {
++    throw new Error(`invalid encryption key (${bytes.length} bytes)`);
++  }
++  return bytes;
++};
++
++const toBytes = async (
++  data: Uint8Array<ArrayBuffer> | ArrayBuffer | Blob | File | string,
++): Promise<Uint8Array> =>
++  typeof data === "string"
++    ? new TextEncoder().encode(data)
++    : data instanceof Uint8Array
++    ? data
++    : data instanceof Blob
++    ? new Uint8Array(await blobToArrayBuffer(data))
++    : new Uint8Array(data);
++
++// An ArrayBuffer of exactly these bytes (a Uint8Array may view a larger buffer).
++const ownBuffer = (bytes: Uint8Array): ArrayBuffer =>
++  bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
++    ? (bytes.buffer as ArrayBuffer)
++    : (bytes.slice().buffer as ArrayBuffer);
++
+ export const generateEncryptionKey = async <
+   T extends "string" | "cryptoKey" = "string",
+ >(
+   returnAs?: T,
+ ): Promise<T extends "cryptoKey" ? CryptoKey : string> => {
+-  const key = await window.crypto.subtle.generateKey(
+-    {
+-      name: "AES-GCM",
+-      length: ENCRYPTION_KEY_BITS,
+-    },
+-    true, // extractable
+-    ["encrypt", "decrypt"],
+-  );
+-  return (
+-    returnAs === "cryptoKey"
+-      ? key
+-      : (await window.crypto.subtle.exportKey("jwk", key)).k
+-  ) as T extends "cryptoKey" ? CryptoKey : string;
++  if (returnAs === "cryptoKey") {
++    // nothing in the app asks for a CryptoKey, and there is none without crypto.subtle
++    throw new Error("CryptoKey keys are not available");
++  }
++  const key = window.crypto.getRandomValues(new Uint8Array(KEY_BYTES));
++  return toBase64Url(key) as T extends "cryptoKey" ? CryptoKey : string;
+ };
+ 
+-export const getCryptoKey = (key: string, usage: KeyUsage) =>
+-  window.crypto.subtle.importKey(
+-    "jwk",
+-    {
+-      alg: "A128GCM",
+-      ext: true,
+-      k: key,
+-      key_ops: ["encrypt", "decrypt"],
+-      kty: "oct",
+-    },
+-    {
+-      name: "AES-GCM",
+-      length: ENCRYPTION_KEY_BITS,
+-    },
+-    false, // extractable
+-    [usage],
+-  );
+-
+ export const encryptData = async (
+   key: string | CryptoKey,
+   data: Uint8Array<ArrayBuffer> | ArrayBuffer | Blob | File | string,
+ ): Promise<{ encryptedBuffer: ArrayBuffer; iv: Uint8Array<ArrayBuffer> }> => {
+-  const importedKey =
+-    typeof key === "string" ? await getCryptoKey(key, "encrypt") : key;
++  if (typeof key !== "string") {
++    throw new Error("CryptoKey keys are not available");
++  }
+   const iv = createIV();
+-  const buffer: ArrayBuffer | Uint8Array<ArrayBuffer> =
+-    typeof data === "string"
+-      ? new TextEncoder().encode(data)
+-      : data instanceof Uint8Array
+-      ? data
+-      : data instanceof Blob
+-      ? await blobToArrayBuffer(data)
+-      : data;
+-
+   // We use symmetric encryption. AES-GCM is the recommended algorithm and
+   // includes checks that the ciphertext has not been modified by an attacker.
+-  const encryptedBuffer = await window.crypto.subtle.encrypt(
+-    {
+-      name: "AES-GCM",
+-      iv,
+-    },
+-    importedKey,
+-    buffer,
+-  );
+-
+-  return { encryptedBuffer, iv };
++  const encrypted = gcm(keyBytes(key), iv).encrypt(await toBytes(data));
++  return { encryptedBuffer: ownBuffer(encrypted), iv };
+ };
+ 
+ export const decryptData = async (
+@@ -82,13 +98,11 @@ export const decryptData = async (
+   encrypted: Uint8Array<ArrayBuffer> | ArrayBuffer,
+   privateKey: string,
+ ): Promise<ArrayBuffer> => {
+-  const key = await getCryptoKey(privateKey, "decrypt");
+-  return window.crypto.subtle.decrypt(
+-    {
+-      name: "AES-GCM",
+-      iv,
+-    },
+-    key,
+-    encrypted,
++  const bytes =
++    encrypted instanceof Uint8Array ? encrypted : new Uint8Array(encrypted);
++  // throws when the key is wrong or the data was changed, as Web Crypto does
++  const decrypted = gcm(keyBytes(privateKey), new Uint8Array(iv)).decrypt(
++    bytes,
+   );
++  return ownBuffer(decrypted);
+ };
+diff --git a/packages/excalidraw/package.json b/packages/excalidraw/package.json
+index 7d0c7bc..7dffe77 100644
+--- a/packages/excalidraw/package.json
++++ b/packages/excalidraw/package.json
+@@ -141,6 +141,7 @@
+     "@excalidraw/mermaid-to-excalidraw": "3.6.0",
+     "@excalidraw/sloppy": "workspace:*",
+     "@lezer/highlight": "^1.0.0",
++    "@noble/ciphers": "^1.3.0",
+     "browser-fs-access": "0.38.0",
+     "canvas-roundrect-polyfill": "0.0.1",
+     "clsx": "1.1.1",
+-- 
+2.55.0.windows.3
+

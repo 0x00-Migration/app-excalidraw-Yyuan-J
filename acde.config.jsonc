@@ -1,27 +1,99 @@
 {
   "$schema": "./acde.config.schema.json",
-  // A window app: a plain web page (index.html), with an optional backend in server.ts. System features come from
-  // acde:* modules (import { fs } from 'acde:fs'), granted by capabilities. For editor types write
-  // /// <reference types="@acde/api/app" /> (the app modules; shell modules are only for desktops and their own apps).
+  // Excalidraw (https://github.com/excalidraw/excalidraw) for Dopame OS: a hand-drawn style
+  // whiteboard with live collaboration.
+  // The backend (src/server.js) serves the built excalidraw-app (web/, built from upstream/ +
+  // patches/ by scripts/build.mjs), relays collaboration (src/room.js, from excalidraw-room)
+  // and stores rooms, images and share links, so the entry is "/".
   "type": "app",
-  "id": "my-app",
-  "label": "My App",
-  // icon: a freedesktop icon name (application-x-executable, accessories-calculator …) or an .svg / .png in the project (like "icon.svg"),
-  // copied into the package at build time.
-  "icon": "application-x-executable",
-  "entry": "index.html",
-  // capabilities: the system features the app uses. "fs": true gives the app's private folder and the folders the user
-  // picks for it; name public places in fs.roots, and declaring one is what gives the app access to it:
-  // "fs": { "roots": ["documents"] }
-  // (desktop, documents, downloads, music, pictures, videos).
+  "id": "excalidraw",
+  "label": "Excalidraw",
+  "description": "A hand-drawn style whiteboard: draw alone or together in a room, add images and share read-only links.",
+  "icon": "icon.svg",
+  "public": "web",
+  "entry": "web/index.html",
+  "size": [1280, 820],
+  // Two windows of the app are two people in the same collaboration room.
+  "multiple": true,
   "capabilities": {},
-  // optional: capabilities the app can run without; they are not imported statically but taken with
-  // await import('acde:<name>'), which rejects where the platform lacks them.
+  // What the system agent can do in the app (src/page/actions.js): each does what the same
+  // click in the window does.
+  "actions": [
+    {
+      "name": "get_scene",
+      "description": "What is on the canvas: the number of elements by type, the texts, the number of images, whether the window is in a collaboration room (with its link) and how many people are in it.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "annotations": { "readOnly": true }
+    },
+    {
+      "name": "add_shape",
+      "description": "Draw a shape on the canvas: a rectangle, ellipse or diamond (with an optional text inside), an arrow or line from x,y by width,height, or a text at x,y.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "type": { "type": "string", "enum": ["rectangle", "ellipse", "diamond", "arrow", "line", "text"] },
+          "x": { "type": "number", "description": "Left, in canvas pixels (default 0)" },
+          "y": { "type": "number", "description": "Top, in canvas pixels (default 0)" },
+          "width": { "type": "number", "description": "Default 200" },
+          "height": { "type": "number", "description": "Default 100" },
+          "text": { "type": "string", "description": "The text of a text element, or the label inside a shape" },
+          "strokeColor": { "type": "string", "description": "A CSS color such as #1971c2" },
+          "backgroundColor": { "type": "string", "description": "A CSS color; the shape is then filled" }
+        },
+        "required": ["type"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "clear_canvas",
+      "description": "Remove everything from the canvas (it can be undone in the window).",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+      "annotations": { "destructive": true }
+    },
+    {
+      "name": "start_collaboration",
+      "description": "Start a live collaboration room with what is on the canvas and return its link, which other windows join with join_room.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    {
+      "name": "join_room",
+      "description": "Join a collaboration room by its link (…#room=<id>,<key>).",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "link": { "type": "string" } },
+        "required": ["link"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stop_collaboration",
+      "description": "Leave the collaboration room and keep the drawing as it is in this window; the others no longer get its changes.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    {
+      "name": "create_share_link",
+      "description": "Make a read-only share link (…#json=<id>,<key>) of what is on the canvas, images included.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    {
+      "name": "open_share_link",
+      "description": "Open a share link made with create_share_link: its drawing replaces what is on the canvas.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "link": { "type": "string" } },
+        "required": ["link"],
+        "additionalProperties": false
+      }
+    }
+  ],
   "optional": [],
-  // services: desktop services the app uses (import 'acde:<name>'); not the name of a system module.
   "services": [],
-  // requests: the private requests the app accepts (another app calls open('my-app', { kind: '<name>' }));
-  // schemes: the URL schemes whose links it opens (lower case, without the colon).
   "requests": [],
-  "schemes": []
+  "schemes": [],
+  "backend": {
+    "entry": "src/server.js",
+    "port": 3002,
+    // One backend for all windows, so every window joins the same rooms.
+    "lifetime": "app"
+  }
 }

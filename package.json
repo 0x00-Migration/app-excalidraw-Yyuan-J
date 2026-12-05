@@ -1,11 +1,16 @@
 {
-  "name": "my-app",
+  "name": "excalidraw",
   "private": true,
   "type": "module",
   "scripts": {
+    "build:web": "bun scripts/build.mjs",
     "dev": "acdev dev",
     "build": "acdev build",
-    "check": "acdev check"
+    "check": "acdev check",
+    "test": "acdev test"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.1"
   },
   "devDependencies": {
     "@acde/api": "file:./.acde-sdk"
