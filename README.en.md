@@ -77,6 +77,8 @@ Everything is in the app's data folder `ACDE_APP_DATA`: `scenes/`, `files/`, `li
 
 No other programs, nothing to install on the spot.
 
+Memory: the app sets `heapMb: 1024` in `acde.config.jsonc`; the sandbox memory cap is 4 × heapMb, which is 4 GiB (FAQ Q19; 1 GiB without it).
+
 ## Core functions and how to check them
 
 1. **Two windows join the same room: shapes and the pointer drawn in one appear live in the other**
@@ -169,7 +171,17 @@ Call them in order on a freshly installed app. The end-to-end test `the action t
 
 Inserting an image (core function 2) has no action: drag an image onto the canvas or use "Insert image" in the toolbar.
 
-Buttons, menu items, text fields, dialogs and tabs all have names, so the agent can also work the UI directly.
+### The system agent can operate the UI
+
+The agent works through the roles and names in the page's semantic tree (names below are for the English interface; the interface follows the system language):
+
+- In the menu (the menu button has `data-testid` `main-menu-trigger`), **My boards…** is a `menuitem`; **Open link…** and **Live collaboration…** are buttons on the welcome screen and in the menu; **Share** (top right) is a button.
+- Collaboration dialog: **Start session** and **Stop session** are buttons; the in-page confirm before stopping is a `dialog` with its own **Stop session** button.
+- The "Open a link" dialog (`dialog`): its text box is named **Link**, **Open** is a button; a bad link shows an `alert`.
+- The "My boards" dialog (`dialog`): **Boards / Recent rooms / Share links** are `tab`s, and each page is a named region; there is a text box for the board name and a **Save** button; every saved board, room and share link is a `listitem` named after the board name, room id or link id, with **Open / Enter / Copy / Withdraw / Delete** buttons; the confirm for delete and overwrite has clearly named buttons; errors are shown as an `alert`.
+- The canvas itself is a `<canvas>` and its shapes have no names; to draw, clear or read the canvas the agent uses the actions above (`add_shape`, `clear_canvas`, `get_scene`), never pixel-coordinate mouse moves.
+
+The end-to-end tests (`e2e/app.e2e.ts`) find controls by these roles and names.
 
 ## End-to-end tests
 
@@ -205,6 +217,7 @@ acdev test
 ## Known issues
 
 - "Text to diagram" (AI) uses excalidraw.com's AI service, which needs the internet; it was not changed.
+- On the public Dopame images up to 2026-12-05 (acdes 0.2.1), backend data under the app data folder is not kept after quit (saved boards, room scenes, images and share links live there), and the app memory cap is only 1 GiB; FAQ Q22 says the review image fixed both.
 - After a window closes, a room link is found again only in "My boards › Recent rooms" or wherever it was saved: there is no address bar and no browser history.
 
 ## AI tools
