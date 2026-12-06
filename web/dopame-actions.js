@@ -19,6 +19,15 @@ const app = async () => {
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// A second window of this app (needs the "open" capability in acde.config.jsonc). The menu
+// item "New window" (patch 0007) calls it through window.dopameOpenNewWindow. It throws when
+// the runtime cannot open one (for example the single-app session of acdev test).
+const openNewWindow = async () => {
+	const { open } = await import("acde:open");
+	const opened = await open("excalidraw");
+	return opened?.window?.id ?? null;
+};
+window.dopameOpenNewWindow = openNewWindow;
 const sceneInfo = ({ api, collab }) => {
 	const elements = api.getSceneElements();
 	const byType = {};
@@ -37,6 +46,9 @@ const sceneInfo = ({ api, collab }) => {
 };
 
 const handlers = {
+	async open_new_window() {
+		return { opened: true, window: await openNewWindow() };
+	},
 	async get_scene() {
 		return sceneInfo(await app());
 	},

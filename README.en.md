@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-> Status: migration done, waiting for the organizers' review (2026-12-05). Packaged with acdev 1.2.3 (`acdev check`, `acdev build`); the 10 end-to-end tests passed twice in a row in the real runtime (see "End-to-end tests").
+> Status: migration done, waiting for the organizers' review (2026-12-05). Packaged with acdev 1.2.3 (`acdev check`, `acdev build`); the 11 end-to-end tests passed twice in a row in the real runtime (see "End-to-end tests").
 
 [Excalidraw](https://github.com/excalidraw/excalidraw), the hand-drawn style whiteboard, as a Dopame app: draw alone, or with several windows in one collaboration room; add images; make read-only share links. The collaboration server [excalidraw-room](https://github.com/excalidraw/excalidraw-room) is merged into the app's own backend, and room drawings, images and share links are stored on this computer, with no internet needed.
 
@@ -38,7 +38,7 @@ bun scripts/build.mjs   # upstream/ + patches/ -> web/
 
 | Part | Files | What it does |
 |---|---|---|
-| Page | `web/` (built by `scripts/build.mjs`) | excalidraw-app's Vite build with the 6 patches in `patches/`. The config has `"public": "web"`, `"entry": "web/index.html"` |
+| Page | `web/` (built by `scripts/build.mjs`) | excalidraw-app's Vite build with the 8 patches in `patches/`. The config has `"public": "web"`, `"entry": "web/index.html"` |
 | Backend | `src/server.js` | One process does the work of excalidraw.com's three services: the collaboration relay, room storage (Firebase Firestore and Storage before), share-link storage (json.excalidraw.com before) |
 | Collaboration relay | `src/room.js` | excalidraw-room's socket.io relay, about 100 lines, merged into the backend |
 | Agent actions | `src/page/actions.js` | Copied to `web/dopame-actions.js` at build time, one more module script of the page |
@@ -53,6 +53,8 @@ bun scripts/build.mjs   # upstream/ + patches/ -> web/
 | 0004 | "Open link…" in the menu and on the welcome screen: paste a room link or a share link | A window has no address bar to paste a link someone sent. Also adds `window.excalidrawDopame` for the agent actions and the tests |
 | 0005 | Fonts from the app instead of a CDN; no analytics script; no Excalidraw+ promotion, sign-up links or "Export to Excalidraw+" | The app must not depend on the internet; Excalidraw+ is a paid website |
 | 0006 | New feature "My boards" (see "New features") | |
+| 0007 | A "New window" item in the main menu, calling `window.dopameOpenNewWindow` from the page script | There must be a place to open a second window for two windows in one room; the config declares the `open` capability too |
+| 0008 | The confirm before delete, withdraw and overwrite in "My boards" is a plain dialog: the question and two buttons, the action (**Delete** / **Withdraw** / **Open**) and **Cancel** | It used the overwrite dialog of Excalidraw, which also shows the "Export to image / Save to disk / Export to Excalidraw+" blocks that have nothing to do with deleting |
 
 ### Backend API
 
@@ -117,7 +119,7 @@ All in menu → "My boards…", in three tabs. Each has a UI, agent actions and 
 
 ## Agent actions
 
-`acde.config.jsonc` declares 16 actions, answered by the page through `acde:actions`. Each does what the same click in the window does.
+`acde.config.jsonc` declares 17 actions, answered by the page through `acde:actions`. Each does what the same click in the window does.
 
 | Action | What it does | Read only | Changes or deletes data |
 |---|---|---|---|
@@ -137,6 +139,7 @@ All in menu → "My boards…", in three tabs. Each has a UI, agent actions and 
 | `delete_room` | Delete what this computer stores of a room | no | Yes: deletes the room's drawing and images |
 | `list_share_links` | List the share links made here | yes | No |
 | `revoke_share_link` | Withdraw a share link | no | Yes: deletes the link's drawing and images, so the link opens nothing |
+| `open_new_window` | Opens a second window of the app (the same as the menu's "New window") | no | No |
 
 Actions marked "Yes" carry `"destructive": true` in `acde.config.jsonc`; when the agent calls one, Dopame stops at a system confirm dialog first (FAQ Q22). The others run directly.
 
@@ -168,6 +171,7 @@ Call them in order on a freshly installed app. The end-to-end test `the action t
 | 18 | `delete_room` | New: Delete a room | `{"roomId":"<roomId of step 15>"}` | `rooms` is `[]`; `/api/scenes/<roomId>` answers 404 |
 | 19 | `delete_board` | New: My boards | `{"name":"Plan"}` | `boards` is `[]` |
 | 20 | `add_shape` | Errors | `{"type":"star"}` | error `invalid_args` |
+| 21 | `open_new_window` | Two windows (core functions 1, 5) | `{}` | opens a second window in Dopame; the single-app session of `acdev test` cannot, and answers with an error that says why (`apps.open is not supported in this session`), not "forbidden" |
 
 Inserting an image (core function 2) has no action: drag an image onto the canvas or use "Insert image" in the toolbar.
 
@@ -175,10 +179,10 @@ Inserting an image (core function 2) has no action: drag an image onto the canva
 
 The agent works through the roles and names in the page's semantic tree (names below are for the English interface; the interface follows the system language):
 
-- In the menu (the menu button has `data-testid` `main-menu-trigger`), **My boards…** is a `menuitem`; **Open link…** and **Live collaboration…** are buttons on the welcome screen and in the menu; **Share** (top right) is a button.
+- In the menu (the menu button has `data-testid` `main-menu-trigger`), **My boards…** and **New window** are `menuitem`s; **Open link…** and **Live collaboration…** are buttons on the welcome screen and in the menu; **Share** (top right) is a button.
 - Collaboration dialog: **Start session** and **Stop session** are buttons; the in-page confirm before stopping is a `dialog` with its own **Stop session** button.
 - The "Open a link" dialog (`dialog`): its text box is named **Link**, **Open** is a button; a bad link shows an `alert`.
-- The "My boards" dialog (`dialog`): **Boards / Recent rooms / Share links** are `tab`s, and each page is a named region; there is a text box for the board name and a **Save** button; every saved board, room and share link is a `listitem` named after the board name, room id or link id, with **Open / Enter / Copy / Withdraw / Delete** buttons; the confirm for delete and overwrite has clearly named buttons; errors are shown as an `alert`.
+- The "My boards" dialog (`dialog`): **Boards / Recent rooms / Share links** are `tab`s, and each page is a named region; there is a text box for the board name and a **Save** button; every saved board, room and share link is a `listitem` named after the board name, room id or link id, with **Open / Enter / Copy / Withdraw / Delete** buttons; the confirm for delete, withdraw and overwrite is an `alertdialog` with only the question and two buttons (**Delete** / **Withdraw** / **Open**, and **Cancel**); errors are shown as an `alert`.
 - The canvas itself is a `<canvas>` and its shapes have no names; to draw, clear or read the canvas the agent uses the actions above (`add_shape`, `clear_canvas`, `get_scene`), never pixel-coordinate mouse moves.
 
 The end-to-end tests (`e2e/app.e2e.ts`) find controls by these roles and names.
@@ -199,6 +203,7 @@ The end-to-end tests (`e2e/app.e2e.ts`) find controls by these roles and names.
 | New: Share links | Copy from the list to the clipboard; after withdrawing, the backend answers 404 |
 | New features' actions | Save, open and delete boards, list and withdraw links, list and delete rooms |
 | Action table | The calls of "How to test each action" one by one; each result is as the table says |
+| New window | **New window** in the main menu has a name; clicking it and calling `open_new_window` never answer "forbidden" (`acdev test` answers "not supported") |
 
 ```sh
 acdev test
@@ -216,8 +221,9 @@ acdev test
 
 ## Known issues
 
+- **A second window does not open in the VM either**: checked in a VM on the `dopameos-20261205` image, even apps that declare the `open` capability (trek, agar-io-clone) get no second window from `open`; the platform closes the only window and opens it again (a platform issue, not the app's). This app declares `open` too (`capabilities.open` in the config), has **New window** in the main menu and the `open_new_window` action, and on this image it does not open a second window either. So the parts of core functions 1 and 5 that need a second window were not checked with two real windows; the sync between two windows was checked with a second client of the same backend (two browser tabs on one backend, by hand); in `acdev test` each core function is checked from one window through the same backend, store and encryption, see "End-to-end tests".
 - "Text to diagram" (AI) uses excalidraw.com's AI service, which needs the internet; it was not changed.
-- On the public Dopame images up to 2026-12-05 (acdes 0.2.1), backend data under the app data folder is not kept after quit (saved boards, room scenes, images and share links live there), and the app memory cap is only 1 GiB; FAQ Q22 says the review image fixed both.
+- Data: closing and reopening the app keeps its data (the boards, room scenes, images and share links in the app data folder). Verified in a Dopame VM (image dopameos-20261205: the data was there after quitting the app and after restarting the session). Memory: without heapMb the cap is 1 GiB, with heapMb: 1024 it is 4 GiB (FAQ Q19); this app sets `heapMb: 1024`, so the cap is 4 GiB.
 - After a window closes, a room link is found again only in "My boards › Recent rooms" or wherever it was saved: there is no address bar and no browser history.
 
 ## AI tools

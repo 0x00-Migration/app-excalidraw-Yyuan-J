@@ -14,6 +14,7 @@ const LIVE = /^(实时协作\.\.\.|Live collaboration\.\.\.)$/
 const START = /^(开始会话|Start session)$/
 const STOP = /^(结束会话|停止会话|Stop session)$/
 const OPEN_LINK = /^(打开链接…|Open link…)$/
+const NEW_WINDOW = /^(新窗口|New window)$/
 
 type Scene = {
   elements: number
@@ -207,9 +208,10 @@ const openMyBoards = async (app: AppWindow, tab?: RegExp) => {
   if (tab) await app.getByRole('tab', { name: tab }).click()
 }
 
-// The confirmation the dialog asks (Excalidraw's own confirm dialog).
+// The question the dialog asks before it deletes or replaces something (patch 0008): the question,
+// the action and Cancel, and none of the export blocks of Excalidraw's overwrite dialog.
 const confirmIn = (app: AppWindow, name: RegExp) =>
-  app.locator('.OverwriteConfirm').getByRole('button', { name }).click()
+  app.getByRole('alertdialog').getByRole('button', { name }).click()
 
 test('a board saved under a name opens again, also after the window reopens', async ({ app, acde }) => {
   await ready(app!)
@@ -235,6 +237,11 @@ test('a board saved under a name opens again, also after the window reopens', as
   // Deleting asks first.
   await openMyBoards(app!)
   await app!.getByRole('dialog').getByRole('listitem', { name: 'Week plan' }).getByRole('button', { name: DELETE }).click()
+  const ask = app!.getByRole('alertdialog')
+  await expect(ask).toContainText(/Week plan/)
+  await expect(ask.getByRole('button')).toHaveCount(2)
+  await expect(ask.getByRole('button', { name: /^(取消|Cancel)$/ })).toBeVisible()
+  await expect(app!.getByText(/导出为图片|Export to image|保存到本地|Save to disk|Excalidraw\+/)).toHaveCount(0)
   await confirmIn(app!, DELETE)
   await expect(app!.getByText(/^(还没有保存的画板。|No saved boards yet\.)$/)).toBeVisible()
   expect((await action(acde, 'list_boards')).boards).toEqual([])
@@ -371,4 +378,20 @@ test('the action table of the README holds, step by step', async ({ app, acde })
   // 20
   const s20: any = await acde.action('excalidraw', 'add_shape', { type: 'star' })
   expect(s20.error.code).toBe('invalid_args')
+  // 21: a second window; this single-app session cannot show one, so the answer is either ok
+  // or an error that says why, never a forbidden one (the app has the "open" capability)
+  const s21: any = await acde.action('excalidraw', 'open_new_window', {})
+  expect(s21.ok === true || typeof s21.error?.message === 'string').toBe(true)
+  expect(String(s21.error?.message ?? '')).not.toMatch(/forbidden|not allowed|permission/i)
+})
+
+test('Menu > New window: the item has a name and answers without a forbidden error', async ({ app }) => {
+  await ready(app!)
+  await app!.locator('[data-testid="main-menu-trigger"]').click()
+  const item = app!.getByRole('menuitem', { name: NEW_WINDOW })
+  await expect(item).toBeVisible()
+  await item.click()
+  // acdev test cannot show a second window: the page says so in a toast, and never "forbidden"
+  await new Promise((resolve) => setTimeout(resolve, 1500))
+  await expect(app!.getByText(/forbidden|not allowed|permission/i)).toHaveCount(0)
 })

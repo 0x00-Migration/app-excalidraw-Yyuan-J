@@ -17,7 +17,8 @@
   "size": [1280, 820],
   // Two windows of the app are two people in the same collaboration room.
   "multiple": true,
-  "capabilities": {},
+  // open: lets the page open a second window of this app (acde:open), used by Menu > New window and the open_new_window action.
+  "capabilities": { "open": ["excalidraw"] },
   // What the system agent can do in the app (src/page/actions.js): each does what the same
   // click in the window does.
   "actions": [
@@ -163,6 +164,11 @@
       },
       // Replaces what is on the canvas with the shared drawing.
       "annotations": { "destructive": true }
+    },
+    {
+      "name": "open_new_window",
+      "description": "Open a second window of the app (the same as Menu > New window). Two windows of the app can join the same collaboration room.",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
     }
   ],
   "optional": [],

@@ -1,0 +1,119 @@
+From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
+Subject: [PATCH 8/8] Dopame: My boards asks a plain question (no export blocks) before deleting
+
+---
+diff --git a/excalidraw-app/dopame/MyBoardsDialog.scss b/excalidraw-app/dopame/MyBoardsDialog.scss
+index 2251724..72cf49e 100644
+--- a/excalidraw-app/dopame/MyBoardsDialog.scss
++++ b/excalidraw-app/dopame/MyBoardsDialog.scss
+@@ -85,5 +85,22 @@
+         font-size: 0.75rem;
+       }
+     }
++
++    &__ask {
++      display: flex;
++      flex-direction: column;
++      gap: 1.25rem;
++      padding: 0.5rem 0 0;
++
++      p {
++        margin: 0;
++        font-size: 1rem;
++      }
++    }
++
++    &__ask-buttons {
++      display: flex;
++      gap: 0.75rem;
++    }
+   }
+ }
+diff --git a/excalidraw-app/dopame/MyBoardsDialog.tsx b/excalidraw-app/dopame/MyBoardsDialog.tsx
+index f4d177b..e624df8 100644
+--- a/excalidraw-app/dopame/MyBoardsDialog.tsx
++++ b/excalidraw-app/dopame/MyBoardsDialog.tsx
+@@ -4,7 +4,6 @@
+ import { Dialog } from "@excalidraw/excalidraw/components/Dialog";
+ import { FilledButton } from "@excalidraw/excalidraw/components/FilledButton";
+ import { TextField } from "@excalidraw/excalidraw/components/TextField";
+-import { openConfirmModal } from "@excalidraw/excalidraw/components/OverwriteConfirm/OverwriteConfirmState";
+ import { t } from "@excalidraw/excalidraw/i18n";
+ import { useCallback, useEffect, useState } from "react";
+ 
+@@ -54,6 +53,12 @@ export const MyBoardsDialog = ({
+   const [name, setName] = useState("");
+   const [error, setError] = useState("");
+   const [busy, setBusy] = useState(false);
++  const [ask, setAsk] = useState<{
++    title: string;
++    description: string;
++    actionLabel: string;
++    resolve: (answer: boolean) => void;
++  } | null>(null);
+ 
+   const refresh = useCallback(async () => {
+     setRooms(listRecentRooms());
+@@ -92,8 +97,17 @@ export const MyBoardsDialog = ({
+     }
+   };
+ 
++  // A plain question in this dialog (not Excalidraw's overwrite dialog, which also offers
++  // to export the drawing): the question, the action and Cancel.
+   const confirm = (title: string, description: string, actionLabel: string) =>
+-    openConfirmModal({ title, description, actionLabel, color: "danger" });
++    new Promise<boolean>((resolve) =>
++      setAsk({ title, description, actionLabel, resolve }),
++    );
++
++  const answer = (value: boolean) => {
++    ask?.resolve(value);
++    setAsk(null);
++  };
+ 
+   const activeRoomId = isCollaborating
+     ? window.location.hash.match(/^#room=([^,]+),/)?.[1]
+@@ -102,10 +116,34 @@ export const MyBoardsDialog = ({
+   return (
+     <Dialog
+       size="regular"
+-      onCloseRequest={close}
++      onCloseRequest={() => (ask ? answer(false) : close())}
+       title={t("dopame.title")}
+       className="MyBoardsDialog"
+     >
++      {ask && (
++        <div
++          className="MyBoardsDialog__ask"
++          role="alertdialog"
++          aria-label={ask.title}
++        >
++          <p>{ask.description}</p>
++          <div className="MyBoardsDialog__ask-buttons">
++            <FilledButton
++              color="danger"
++              size="large"
++              label={ask.actionLabel}
++              onClick={() => answer(true)}
++            />
++            <FilledButton
++              variant="outlined"
++              size="large"
++              label={t("buttons.cancel")}
++              onClick={() => answer(false)}
++            />
++          </div>
++        </div>
++      )}
++      <div hidden={!!ask}>
+       <div className="MyBoardsDialog__tabs" role="tablist">
+         {(["boards", "rooms", "links"] as const).map((key) => (
+           <button
+@@ -317,6 +355,7 @@ export const MyBoardsDialog = ({
+           )}
+         </section>
+       )}
++      </div>
+     </Dialog>
+   );
+ };

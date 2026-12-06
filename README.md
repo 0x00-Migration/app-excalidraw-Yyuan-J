@@ -2,7 +2,7 @@
 
 中文 | [English](README.en.md)
 
-> 状态：迁移完成，待主办方验收（2026-12-05）。用 acdev 1.2.3 打包通过（`acdev check`、`acdev build`），10 个端到端测试在真实运行时里连续跑两遍，全部通过（见「端到端测试」）。
+> 状态：迁移完成，待主办方验收（2026-12-05）。用 acdev 1.2.3 打包通过（`acdev check`、`acdev build`），11 个端到端测试在真实运行时里连续跑两遍，全部通过（见「端到端测试」）。
 
 把 [Excalidraw](https://github.com/excalidraw/excalidraw) 手绘风格白板做成 Dopame 应用：一个人画，或几个窗口进同一个协作房间一起画；插图片；生成只读分享链接。协作服务器 [excalidraw-room](https://github.com/excalidraw/excalidraw-room) 并进了应用自己的后端，房间画面、图片和分享链接都存在这台电脑上，不用联网。
 
@@ -38,7 +38,7 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 
 | 部分 | 文件 | 做什么 |
 |---|---|---|
-| 页面 | `web/`（由 `scripts/build.mjs` 构建） | excalidraw-app 的 Vite 构建结果，加上 `patches/` 里的 6 个补丁。配置里是 `"public": "web"`、`"entry": "web/index.html"` |
+| 页面 | `web/`（由 `scripts/build.mjs` 构建） | excalidraw-app 的 Vite 构建结果，加上 `patches/` 里的 8 个补丁。配置里是 `"public": "web"`、`"entry": "web/index.html"` |
 | 后端 | `src/server.js` | 一个进程做 excalidraw.com 三个服务的事：协作中继、房间存储（原来是 Firebase Firestore 和 Storage）、分享链接存储（原来是 json.excalidraw.com） |
 | 协作中继 | `src/room.js` | excalidraw-room 的 socket.io 中继，约 100 行，并进后端 |
 | 总管能调用 | `src/page/actions.js` | 构建时复制成 `web/dopame-actions.js`，作为页面的一个模块脚本 |
@@ -53,6 +53,8 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 | 0004 | 菜单和欢迎页加「打开链接…」：粘贴房间链接或分享链接打开 | 窗口没有地址栏，别人发来的链接没处粘贴。同时加了 `window.excalidrawDopame`，给总管动作和测试用 |
 | 0005 | 字体用应用里带的，不从 CDN 下载；去掉统计脚本；去掉 Excalidraw+ 的广告、注册链接和「导出到 Excalidraw+」 | 应用不能依赖外网；Excalidraw+ 是收费网站 |
 | 0006 | 新功能「我的画板」（见下面「新功能」） | |
+| 0007 | 主菜单加「新窗口」（New window），调用页面脚本里的 `window.dopameOpenNewWindow` | 两个窗口进同一个房间要有地方开第二个窗口；配置里同时声明了 `open` 能力 |
+| 0008 | 「我的画板」里删除、撤回、覆盖前的确认框改成普通对话框：只有问题和两个按钮，**删除**（或 **撤回** / **打开**）和 **取消** | 原来用的是 Excalidraw 的覆盖确认框，下面还带「导出为图片 / 保存到本地 / 导出到 Excalidraw+」几块，和删除无关，容易点错 |
 
 ### 后端接口
 
@@ -117,7 +119,7 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 
 ## 总管能调用（actions）
 
-`acde.config.jsonc` 里声明了 16 个 action，页面用 `acde:actions` 回答。每个动作做的事和在窗口里点的一样。
+`acde.config.jsonc` 里声明了 17 个 action，页面用 `acde:actions` 回答。每个动作做的事和在窗口里点的一样。
 
 | action | 做什么 | 只读 | 会删改数据 |
 |---|---|---|---|
@@ -137,6 +139,7 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 | `delete_room` | 删除这台电脑存的房间内容 | 否 | 是：删除房间画面和图片 |
 | `list_share_links` | 列出生成过的分享链接 | 是 | 否 |
 | `revoke_share_link` | 撤回分享链接 | 否 | 是：删除链接的画面和图片，链接打不开了 |
+| `open_new_window` | 打开应用的第二个窗口（同主菜单的「新窗口」） | 否 | 否 |
 
 标「会删改数据：是」的 action 在 `acde.config.jsonc` 里带 `"destructive": true`；总管调用它们时，Dopame 会先弹出系统确认框，由用户确认后才执行（FAQ Q22）。其余 action 直接执行。
 
@@ -168,6 +171,7 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 | 18 | `delete_room` | 新功能：删除房间 | `{"roomId":"<第 15 步的 roomId>"}` | `rooms` 是 `[]`；`/api/scenes/<roomId>` 返回 404 |
 | 19 | `delete_board` | 新功能：我的画板 | `{"name":"Plan"}` | `boards` 是 `[]` |
 | 20 | `add_shape` | 出错时 | `{"type":"star"}` | 错误 `invalid_args` |
+| 21 | `open_new_window` | 两个窗口（核心功能 1、5） | `{}` | 在 Dopame 里打开第二个窗口；`acdev test` 的单应用会话开不了，回答是带原因的错误（`apps.open is not supported in this session`），不是「forbidden」 |
 
 插入图片（核心功能 2）没有 action，要在界面里把图片拖进画布或用工具栏「插入图像」。
 
@@ -175,10 +179,10 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 
 总管按页面语义树里的角色和名字操作界面（界面语言跟随系统，括号里是英文界面的名字）：
 
-- 菜单（主菜单按钮的 `data-testid` 是 `main-menu-trigger`）里的 **我的画板…**（My boards…）是 `menuitem`；**打开链接…**（Open link…）和 **实时协作…**（Live collaboration…）在欢迎页和菜单里是按钮；右上角的 **分享**（Share）是按钮。
+- 菜单（主菜单按钮的 `data-testid` 是 `main-menu-trigger`）里的 **我的画板…**（My boards…）和 **新窗口**（New window）是 `menuitem`；**打开链接…**（Open link…）和 **实时协作…**（Live collaboration…）在欢迎页和菜单里是按钮；右上角的 **分享**（Share）是按钮。
 - 协作对话框：**开始会话**（Start session）、**结束会话**（Stop session）是按钮；结束前页面里的确认框是 `dialog`，里面也有 **结束会话** 按钮。
 - 「打开链接」对话框（`dialog`）：文本框名字是 **链接**（Link），**打开**（Open）是按钮；链接不对时的提示是 `alert`。
-- 「我的画板」对话框（`dialog`）：**画板 / 最近的房间 / 分享链接**（Boards / Recent rooms / Share links）是 `tab`，每页是有名字的区域；保存名的文本框，**保存**（Save）是按钮；每个已保存的画板、房间、分享链接是一个 `listitem`，名字就是画板名、房间号、链接号，里面有 **打开 / 进入 / 复制 / 撤回 / 删除** 按钮；删除和覆盖前的确认框里有名字清楚的按钮；出错时的提示是 `alert`。
+- 「我的画板」对话框（`dialog`）：**画板 / 最近的房间 / 分享链接**（Boards / Recent rooms / Share links）是 `tab`，每页是有名字的区域；保存名的文本框，**保存**（Save）是按钮；每个已保存的画板、房间、分享链接是一个 `listitem`，名字就是画板名、房间号、链接号，里面有 **打开 / 进入 / 复制 / 撤回 / 删除** 按钮；删除、撤回和覆盖前的确认框是 `alertdialog`，里面只有问题和两个按钮（**删除** / **撤回** / **打开**，和 **取消**）；出错时的提示是 `alert`。
 - 画布本身是 `<canvas>`，图形没有名字；总管要画图、清空、读画布内容，用上面的 action（`add_shape`、`clear_canvas`、`get_scene`），不用按像素坐标操作鼠标。
 
 端到端测试（`e2e/app.e2e.ts`）按这些角色和名字找控件。
@@ -199,6 +203,7 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 | 新功能：分享链接 | 列表里复制到剪贴板，撤回后后端返回 404 |
 | 新功能的 action | 保存、打开、删除画板，列出和撤回链接，列出和删除房间 |
 | 动作表 | 按「每个动作怎么测」一步步调用，每步结果都和表里写的一样 |
+| 新窗口 | 主菜单里的 **新窗口** 有名字；点它和调用 `open_new_window` 都不报「forbidden」（`acdev test` 里回答「不支持」） |
 
 ```sh
 acdev test
@@ -216,8 +221,9 @@ acdev test
 
 ## 已知问题
 
+- **第二个窗口在虚拟机里也打不开**：在 `dopameos-20261205` 镜像的虚拟机里验证过，连已声明 `open` 能力的应用（trek、agar-io-clone）调用 `open` 也开不出第二个窗口，平台的做法是把唯一的窗口关掉再重开（平台问题，不是应用的问题）。本应用也声明了 `open`（配置里 `capabilities.open`），主菜单有 **新窗口**（New window）、总管有 `open_new_window`，但在这个镜像上同样开不出第二个窗口。所以核心功能 1、5 里依赖第二个窗口的部分，没能用两个真实窗口验证；两个窗口之间的同步，是用同一个后端的第二个客户端验证的（两个浏览器标签页连同一个后端，手动查过）；`acdev test` 里每个核心功能在一个窗口里走同一个后端、存储和加密，见「端到端测试」。
 - 「AI 文字生成图表」用的是 excalidraw.com 的 AI 服务，要联网，这里没有改。
-- 在 2026-12-05 之前的公开 Dopame 镜像（acdes 0.2.1）上，应用数据目录里的后端数据退出应用后不保留（画板、房间画面、图片、分享链接都在这里），应用内存上限也只有 1 GiB；FAQ Q22 说评审镜像已修好这两点。
+- 数据：关掉应用再打开，数据还在（应用数据目录里的画板、房间画面、图片和分享链接）。已在 Dopame 虚拟机里验证（镜像 dopameos-20261205：退出应用后、重启会话后数据都在）。内存：不设 heapMb 时上限是 1 GiB，设 heapMb: 1024 是 4 GiB（FAQ Q19）；本应用设了 `heapMb: 1024`，内存上限是 4 GiB。
 - 关掉窗口后房间链接只能从「我的画板 › 最近的房间」或保存好的链接找回：窗口没有地址栏，也没有浏览器历史。
 
 ## AI 工具

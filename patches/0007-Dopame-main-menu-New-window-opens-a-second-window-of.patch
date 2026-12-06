@@ -1,0 +1,68 @@
+From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
+Subject: [PATCH 7/7] Dopame: main menu item "New window" opens a second window of the app
+
+---
+diff --git a/excalidraw-app/components/AppMainMenu.tsx b/excalidraw-app/components/AppMainMenu.tsx
+index 0662969..9c96859 100644
+--- a/excalidraw-app/components/AppMainMenu.tsx
++++ b/excalidraw-app/components/AppMainMenu.tsx
+@@ -1,5 +1,6 @@
+ import {
+   eyeIcon,
++  ExternalLinkIcon,
+   LibraryIcon,
+   LinkIcon,
+ } from "@excalidraw/excalidraw/components/icons";
+@@ -55,6 +56,22 @@ export const AppMainMenu: React.FC<{
+           {t("openLink.menu")}
+         </MainMenu.Item>
+       )}
++      {/* Dopame OS: a second window of the app (two windows can join one room) */}
++      <MainMenu.Item
++        icon={ExternalLinkIcon}
++        onSelect={async () => {
++          try {
++            await (window as any).dopameOpenNewWindow();
++          } catch (error: any) {
++            (window as any).excalidrawDopame?.api.setToast({
++              message: t("newWindow.failed") + (error?.message ?? error),
++              closable: true,
++            });
++          }
++        }}
++      >
++        {t("newWindow.menu")}
++      </MainMenu.Item>
+       <MainMenu.DefaultItems.CommandPalette className="highlighted" />
+       <MainMenu.DefaultItems.SearchMenu />
+       <MainMenu.DefaultItems.Help />
+diff --git a/packages/excalidraw/locales/en.json b/packages/excalidraw/locales/en.json
+index e11cbf4..48207c0 100644
+--- a/packages/excalidraw/locales/en.json
++++ b/packages/excalidraw/locales/en.json
+@@ -803,6 +803,10 @@
+     "delete": "Delete",
+     "mmb": "Scroll wheel"
+   },
++  "newWindow": {
++    "menu": "New window",
++    "failed": "A second window cannot be opened here: "
++  },
+   "openLink": {
+     "menu": "Open link…",
+     "title": "Open a link",
+diff --git a/packages/excalidraw/locales/zh-CN.json b/packages/excalidraw/locales/zh-CN.json
+index cf8a35f..795caf4 100644
+--- a/packages/excalidraw/locales/zh-CN.json
++++ b/packages/excalidraw/locales/zh-CN.json
+@@ -797,6 +797,10 @@
+     "cli": "Excalidraw CLI",
+     "cliTagline": "为人类与 AI 打造"
+   },
++  "newWindow": {
++    "menu": "新窗口",
++    "failed": "这里打不开第二个窗口："
++  },
+   "openLink": {
+     "menu": "打开链接…",
+     "title": "打开链接",
