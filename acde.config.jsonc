@@ -8,6 +8,8 @@
   "type": "app",
   "id": "excalidraw",
   "label": "Excalidraw",
+  // FAQ Q19: the sandbox memory cap is 4 x heapMb (at most 4 GiB); without heapMb it is 1 GiB.
+  "heapMb": 1024,
   "description": "A hand-drawn style whiteboard: draw alone or together in a room, add images and share read-only links.",
   "icon": "icon.svg",
   "public": "web",
