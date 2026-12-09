@@ -119,12 +119,13 @@ All in menu → "My boards…", in three tabs. Each has a UI, agent actions and 
 
 ## Agent actions
 
-`acde.config.jsonc` declares 17 actions, answered by the page through `acde:actions`. Each does what the same click in the window does.
+`acde.config.jsonc` declares 18 actions, answered by the page through `acde:actions`. Each does what the same click in the window does.
 
 | Action | What it does | Read only | Changes or deletes data |
 |---|---|---|---|
 | `get_scene` | What is on the canvas: elements by type, texts, images, whether in a room, the room link, number of people | yes | No |
 | `add_shape` | Draw a rectangle, ellipse or diamond (with optional text), an arrow, a line or a text | no | No |
+| `insert_image` | Put an image from this computer's Pictures, Downloads, Desktop or Documents folder (png, jpg, gif, webp, svg or bmp, at most 4 MB) on the board at x,y, for example `{"folder":"pictures","file":"trips/photo.png","width":200}`. Without width it is shown at its own width, at most 480. It only adds, nothing is replaced; for a file that does not exist the error lists the images in that folder | no | No |
 | `clear_canvas` | Clear the canvas (can be undone in the window) | no | Yes: removes the canvas content |
 | `start_collaboration` | Start a room and return its link | no | No |
 | `join_room` | Join a room by its link | no | Yes: replaces the canvas content (joining an existing room resets the canvas and shows the room's drawing) |
@@ -202,6 +203,7 @@ The end-to-end tests (`e2e/app.e2e.ts`) find controls by these roles and names.
 | New: Recent rooms and deleting a room | The room is listed; after deleting, the backend answers 404 |
 | New: Share links | Copy from the list to the clipboard; after withdrawing, the backend answers 404 |
 | New features' actions | Save, open and delete boards, list and withdraw links, list and delete rooms |
+| Agent inserts a local image | Put the test photo in Pictures/trips and call `insert_image`: one more image on the canvas, its data loaded; the rectangle drawn before stays; a missing file or a non-image answers `invalid_args` |
 | Action table | The calls of "How to test each action" one by one; each result is as the table says |
 | New window | **New window** in the main menu has a name; clicking it and calling `open_new_window` never answer "forbidden" (`acdev test` answers "not supported") |
 

@@ -8,6 +8,8 @@
 // backend, store and encryption the second window uses.
 import { test, expect, type AppWindow, type Acde } from 'acdev/test'
 import { join } from 'node:path'
+import { copyFileSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 
 const PHOTO = join(import.meta.dir, 'fixtures', 'photo.png')
 const LIVE = /^(实时协作\.\.\.|Live collaboration\.\.\.)$/
@@ -310,6 +312,40 @@ test('the agent saves, opens and deletes boards, and manages rooms and links', a
 
 // README "每个动作怎么测 / How to test each action": the same calls in the same order, and
 // each result checked against what the table says.
+test('the agent inserts a local image file into the board', async ({ app, acde }) => {
+  const started = Date.now() - 1000
+  await ready(app!)
+  // acdev test gives every test empty shared places in a temporary acdev-places-* folder;
+  // put the photo into this test's Pictures/trips (the folders made since the test began).
+  const temp = tmpdir()
+  const places = readdirSync(temp)
+    .filter((name) => name.startsWith('acdev-places-'))
+    .map((name) => join(temp, name))
+    .filter((dir) => statSync(dir).birthtimeMs >= started)
+  expect(places.length).toBeGreaterThan(0)
+  for (const dir of places) {
+    mkdirSync(join(dir, 'pictures', 'trips'), { recursive: true })
+    copyFileSync(PHOTO, join(dir, 'pictures', 'trips', 'photo.png'))
+  }
+  const out = await action(acde, 'insert_image', { file: 'trips/photo.png', x: 40, y: 60, width: 200 })
+  expect(out.added[0].type).toBe('image')
+  expect(out.added[0].width).toBe(200)
+  expect(out.scene.images).toBe(1)
+  await expect.poll(() => loadedFiles(app!), { timeout: 10000 }).toBe(1)
+  // nothing is replaced: a shape drawn before stays, and the image is shown on the canvas
+  await action(acde, 'add_shape', { type: 'rectangle', x: 300, y: 0 })
+  const again = await action(acde, 'insert_image', { folder: 'pictures', file: 'trips/photo.png' })
+  expect(again.scene.images).toBe(2)
+  expect(again.scene.byType.rectangle).toBe(1)
+  // an unknown file answers with the images that are there; a wrong type or folder is refused
+  const missing: any = await acde.action('excalidraw', 'insert_image', { file: 'trips/none.png' })
+  expect(missing.error.code).toBe('invalid_args')
+  expect(missing.error.message).toContain('photo.png')
+  const notImage: any = await acde.action('excalidraw', 'insert_image', { file: 'notes.txt' })
+  expect(notImage.error.code).toBe('invalid_args')
+  expect((await scene(acde)).images).toBe(2)
+})
+
 test('the action table of the README holds, step by step', async ({ app, acde }) => {
   await ready(app!)
   // 1

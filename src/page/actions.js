@@ -6,6 +6,9 @@
 // the editor's own API (excalidrawAPI), the collaboration API, a share link and opening a
 // link. So every action does what the same click in the window does.
 
+const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", bmp: "image/bmp" };
+const IMAGE_FOLDERS = ["pictures", "downloads", "desktop", "documents"];
+const MAX_IMAGE = 4 * 1024 * 1024;
 const SHAPES = ["rectangle", "ellipse", "diamond", "arrow", "line", "text"];
 
 // The hook is set once the editor has started; an action that comes earlier waits for it.
@@ -79,6 +82,50 @@ const handlers = {
 			captureUpdate: "IMMEDIATELY",
 		});
 		return { added: added.map((e) => ({ id: e.id, type: e.type })), scene: sceneInfo(hook) };
+	},
+
+	// Insert an image file from this computer into the board: from Pictures (default),
+	// Downloads, Desktop or Documents (the shared places of "fs" in acde.config.jsonc; an app
+	// sees no absolute paths). The image is added as an image file of the editor and an image
+	// element on the canvas, so it is saved, shared and sent to a room like a dropped image.
+	async insert_image({ folder = "pictures", file, x = 0, y = 0, width }) {
+		if (!IMAGE_FOLDERS.includes(folder)) throw new Error(`folder must be one of ${IMAGE_FOLDERS.join(", ")}`);
+		const name = String(file || "").replace(/\\/g, "/").replace(/^\/+/, "");
+		const mime = IMAGE_TYPES[name.split(".").pop().toLowerCase()];
+		if (!name || !mime) throw new Error(`file must be one of the image types ${Object.keys(IMAGE_TYPES).join(", ")}`);
+		const hook = await app();
+		const { fs } = await import("acde:fs");
+		let bytes;
+		try {
+			bytes = (await fs.readBytes(folder, name)).data;
+		} catch (error) {
+			if (error?.code === "ENOENT") {
+				const { entries } = await fs.list(folder, name.includes("/") ? name.slice(0, name.lastIndexOf("/")) : "").catch(() => ({ entries: [] }));
+				const images = entries.filter((e) => e.kind === "file" && IMAGE_TYPES[e.name.split(".").pop().toLowerCase()]);
+				throw new Error(`file must be one of the images in ${folder}: ${images.map((e) => e.name).join(", ") || "(none)"}`);
+			}
+			throw error;
+		}
+		if (bytes.length > MAX_IMAGE) throw new Error("file must be one of the images of at most 4 MB");
+		let binary = "";
+		for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+		const dataURL = `data:${mime};base64,${btoa(binary)}`;
+		const size = await new Promise((resolve, reject) => {
+			const image = new Image();
+			image.onload = () => resolve({ width: image.naturalWidth || 300, height: image.naturalHeight || 200 });
+			image.onerror = () => reject(new Error("file must be one of the image types: this file is not a readable image"));
+			image.src = dataURL;
+		});
+		const shownWidth = width > 0 ? width : Math.min(size.width, 480);
+		const shownHeight = Math.round((shownWidth * size.height) / size.width);
+		const fileId = Array.from(crypto.getRandomValues(new Uint8Array(20)), (b) => b.toString(16).padStart(2, "0")).join("");
+		hook.api.addFiles([{ id: fileId, mimeType: mime, dataURL, created: Date.now() }]);
+		const added = hook.convertToExcalidrawElements([{ type: "image", fileId, x, y, width: shownWidth, height: shownHeight }]);
+		hook.api.updateScene({
+			elements: [...hook.api.getSceneElementsIncludingDeleted(), ...added],
+			captureUpdate: "IMMEDIATELY",
+		});
+		return { added: added.map((e) => ({ id: e.id, type: e.type, width: e.width, height: e.height })), scene: sceneInfo(hook) };
 	},
 
 	async clear_canvas() {

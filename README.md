@@ -119,12 +119,13 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 
 ## 总管能调用（actions）
 
-`acde.config.jsonc` 里声明了 17 个 action，页面用 `acde:actions` 回答。每个动作做的事和在窗口里点的一样。
+`acde.config.jsonc` 里声明了 18 个 action，页面用 `acde:actions` 回答。每个动作做的事和在窗口里点的一样。
 
 | action | 做什么 | 只读 | 会删改数据 |
 |---|---|---|---|
 | `get_scene` | 画布上有什么：各类元素数量、文字、图片数，是否在房间里，房间链接，人数 | 是 | 否 |
 | `add_shape` | 画矩形、椭圆、菱形（可带文字）、箭头、线或文字 | 否 | 否 |
+| `insert_image` | 把电脑上「图片」「下载」「桌面」或「文档」文件夹里的一张图片（png、jpg、gif、webp、svg、bmp，最大 4 MB）放到画板的 x,y 处，例如 `{"folder":"pictures","file":"trips/photo.png","width":200}`。不给 width 时按原宽显示，最宽 480。只是添加，不替换已有内容；文件不存在时，错误信息列出该文件夹里的图片 | 否 | 否 |
 | `clear_canvas` | 清空画布（在窗口里可以撤销） | 否 | 是：删掉画布内容 |
 | `start_collaboration` | 开一个协作房间，返回房间链接 | 否 | 否 |
 | `join_room` | 用房间链接进入房间 | 否 | 是：替换画布内容（进入已有房间时先重置画布，再显示房间里的画面） |
@@ -202,6 +203,7 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 | 新功能：最近的房间和删除房间 | 列表里有房间，删除后后端返回 404 |
 | 新功能：分享链接 | 列表里复制到剪贴板，撤回后后端返回 404 |
 | 新功能的 action | 保存、打开、删除画板，列出和撤回链接，列出和删除房间 |
+| 总管插入本地图片 | 把测试图片放进「图片/trips」，调用 `insert_image`：画布上多一张图片，图片数据已载入；先画的矩形还在；文件不存在或不是图片时回答 `invalid_args` |
 | 动作表 | 按「每个动作怎么测」一步步调用，每步结果都和表里写的一样 |
 | 新窗口 | 主菜单里的 **新窗口** 有名字；点它和调用 `open_new_window` 都不报「forbidden」（`acdev test` 里回答「不支持」） |
 

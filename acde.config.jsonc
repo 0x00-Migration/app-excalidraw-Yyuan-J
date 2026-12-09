@@ -18,7 +18,8 @@
   // Two windows of the app are two people in the same collaboration room.
   "multiple": true,
   // open: lets the page open a second window of this app (acde:open), used by Menu > New window and the open_new_window action.
-  "capabilities": { "open": ["excalidraw"] },
+  // fs: the insert_image action reads image files from these shared folders (acde:fs); the app only reads them.
+  "capabilities": { "open": ["excalidraw"], "fs": { "roots": ["pictures", "downloads", "desktop", "documents"] } },
   // What the system agent can do in the app (src/page/actions.js): each does what the same
   // click in the window does.
   "actions": [
@@ -44,6 +45,22 @@
           "backgroundColor": { "type": "string", "description": "A CSS color; the shape is then filled" }
         },
         "required": ["type"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "insert_image",
+      "description": "Insert an image file from this computer's Pictures, Downloads, Desktop or Documents folder (png, jpg, gif, webp, svg or bmp, at most 4 MB) into the board at x,y. Without width it is shown at its own width, at most 480. It is added to what is on the canvas; nothing is replaced. An unknown file answers with the images in that folder.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "folder": { "type": "string", "enum": ["pictures", "downloads", "desktop", "documents"], "description": "Default pictures" },
+          "file": { "type": "string", "minLength": 1, "description": "The image file's path inside the folder, such as cat.png or trips/map.jpg" },
+          "x": { "type": "number", "description": "Left, in canvas pixels (default 0)" },
+          "y": { "type": "number", "description": "Top, in canvas pixels (default 0)" },
+          "width": { "type": "number", "exclusiveMinimum": 0, "description": "Shown width in canvas pixels; the height keeps the proportions" }
+        },
+        "required": ["file"],
         "additionalProperties": false
       }
     },
