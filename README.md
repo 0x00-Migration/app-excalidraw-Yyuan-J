@@ -20,11 +20,12 @@
 ```sh
 git clone --recursive https://github.com/0x00-Migration/app-excalidraw-Yyuan-J.git
 cd app-excalidraw-Yyuan-J
-acdev build          # 打出 .acde/，不用联网
+bun install --frozen-lockfile   # 装后端要打进包的 socket.io（要联网，只在第一次）
+acdev build          # 打出 .acde/
 acdev install        # 装进 Dopame OS
 ```
 
-打开应用就能用，不用补依赖、改配置或敲命令。页面已经构建好放在 `web/` 里，所以 `acdev build` 不需要 Node.js 和 pnpm。
+打开应用就能用，不用补依赖、改配置或敲命令。页面已经构建好放在 `web/` 里，所以 `acdev build` 不需要 Node.js 和 pnpm；只有后端用到的 socket.io 要先用 `bun install` 装好（官方 CI 也是先 `bun install --frozen-lockfile` 再 `acdev build`）。
 
 想从源码重新构建页面（要 Node.js 和网络装依赖）：
 

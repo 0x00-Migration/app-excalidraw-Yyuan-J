@@ -20,11 +20,12 @@
 ```sh
 git clone --recursive https://github.com/0x00-Migration/app-excalidraw-Yyuan-J.git
 cd app-excalidraw-Yyuan-J
-acdev build          # builds .acde/, no network needed
+bun install --frozen-lockfile   # installs socket.io, which the backend bundles (needs the network, first time only)
+acdev build          # builds .acde/
 acdev install        # installs into Dopame OS
 ```
 
-Open the app and use it: no dependencies to add, no settings, no commands. The page is already built in `web/`, so `acdev build` needs neither Node.js nor pnpm.
+Open the app and use it: no dependencies to add, no settings, no commands. The page is already built in `web/`, so `acdev build` needs neither Node.js nor pnpm; only socket.io, which the backend uses, has to be installed first with `bun install` (the organizers' CI also runs `bun install --frozen-lockfile` before `acdev build`).
 
 To build the page again from source (needs Node.js and the network to install dependencies):
 
