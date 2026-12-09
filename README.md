@@ -2,7 +2,7 @@
 
 中文 | [English](README.en.md)
 
-> 状态：迁移完成，待主办方验收（2026-12-05）。用 acdev 1.2.3 打包通过（`acdev check`、`acdev build`），11 个端到端测试在真实运行时里连续跑两遍，全部通过（见「端到端测试」）。
+> 状态：迁移完成，待主办方验收（2026-12-09）。用 acdev 1.2.3（1.2.3-ces.7）打包通过（`acdev check`、`acdev build`），12 个端到端测试在真实运行时里连续跑两遍，全部通过（见「端到端测试」）。
 
 把 [Excalidraw](https://github.com/excalidraw/excalidraw) 手绘风格白板做成 Dopame 应用：一个人画，或几个窗口进同一个协作房间一起画；插图片；生成只读分享链接。协作服务器 [excalidraw-room](https://github.com/excalidraw/excalidraw-room) 并进了应用自己的后端，房间画面、图片和分享链接都存在这台电脑上，不用联网。
 
@@ -42,6 +42,7 @@ bun scripts/build.mjs   # upstream/ + patches/ → web/
 | 后端 | `src/server.js` | 一个进程做 excalidraw.com 三个服务的事：协作中继、房间存储（原来是 Firebase Firestore 和 Storage）、分享链接存储（原来是 json.excalidraw.com） |
 | 协作中继 | `src/room.js` | excalidraw-room 的 socket.io 中继，约 100 行，并进后端 |
 | 总管能调用 | `src/page/actions.js` | 构建时复制成 `web/dopame-actions.js`，作为页面的一个模块脚本 |
+| 运行时样式修正 | `src/page/dopame.css` | 构建时复制成 `web/dopame.css`。Dopame 运行时（acde 1.1.1-ces.4）把对话框的遮罩（`position: fixed`）画在对话框上面，对话框发灰、按钮点不到；改成 `position: absolute` 后遮罩回到对话框下面 |
 
 ### 补丁（`patches/`，按顺序打在 `upstream/` 上）
 

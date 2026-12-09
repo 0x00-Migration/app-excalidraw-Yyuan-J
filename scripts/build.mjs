@@ -68,10 +68,15 @@ if (!existsSync(page)) throw new Error("web/index.html is missing");
 // The app's actions for the system agent (src/page/actions.js): one more module script of
 // the page, which acdev bundles with the others.
 cpSync(join(root, "src", "page", "actions.js"), join(web, "dopame-actions.js"));
+// CSS fixes for the Dopame runtime (src/page/dopame.css: dialogs were under their backdrop).
+cpSync(join(root, "src", "page", "dopame.css"), join(web, "dopame.css"));
 const html = readFileSync(page, "utf8");
 if (!html.includes("</head>")) throw new Error("web/index.html has no </head>");
 writeFileSync(
 	page,
-	html.replace("</head>", '<script type="module" src="./dopame-actions.js"></script></head>'),
+	html.replace(
+		"</head>",
+		'<link rel="stylesheet" href="./dopame.css"><script type="module" src="./dopame-actions.js"></script></head>',
+	),
 );
 console.log(`web/ built from excalidraw ${commit.slice(0, 7)} with ${patches.length} patches`);

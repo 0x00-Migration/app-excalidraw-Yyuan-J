@@ -1,0 +1,12 @@
+/* Fixes for the Dopame runtime (scripts/build.mjs copies this file into web/ as dopame.css
+   and links it from index.html).
+
+   Every dialog (Open link, Stop session, My boards, Save…) is a .Modal: a backdrop
+   (.Modal__background, position: fixed, z-index 1) and the dialog (.Modal__content,
+   position: relative, z-index 2). The Dopame runtime (acde 1.1.1-ces.4) draws and hit-tests
+   the fixed backdrop above the dialog, so the dialog looks greyed out and its buttons cannot
+   be clicked. The modal container already covers the whole window (position: absolute,
+   inset 0), so an absolute backdrop covers the same area and stays below the dialog. */
+.excalidraw .Modal__background {
+	position: absolute;
+}

@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-> Status: migration done, waiting for the organizers' review (2026-12-05). Packaged with acdev 1.2.3 (`acdev check`, `acdev build`); the 11 end-to-end tests passed twice in a row in the real runtime (see "End-to-end tests").
+> Status: migration done, waiting for the organizers' review (2026-12-09). Packaged with acdev 1.2.3 (1.2.3-ces.7) (`acdev check`, `acdev build`); the 12 end-to-end tests passed twice in a row in the real runtime (see "End-to-end tests").
 
 [Excalidraw](https://github.com/excalidraw/excalidraw), the hand-drawn style whiteboard, as a Dopame app: draw alone, or with several windows in one collaboration room; add images; make read-only share links. The collaboration server [excalidraw-room](https://github.com/excalidraw/excalidraw-room) is merged into the app's own backend, and room drawings, images and share links are stored on this computer, with no internet needed.
 
@@ -42,6 +42,7 @@ bun scripts/build.mjs   # upstream/ + patches/ -> web/
 | Backend | `src/server.js` | One process does the work of excalidraw.com's three services: the collaboration relay, room storage (Firebase Firestore and Storage before), share-link storage (json.excalidraw.com before) |
 | Collaboration relay | `src/room.js` | excalidraw-room's socket.io relay, about 100 lines, merged into the backend |
 | Agent actions | `src/page/actions.js` | Copied to `web/dopame-actions.js` at build time, one more module script of the page |
+| Runtime CSS fix | `src/page/dopame.css` | Copied to `web/dopame.css` at build time. The Dopame runtime (acde 1.1.1-ces.4) drew the dialogs' backdrop (`position: fixed`) above the dialog, so dialogs looked grey and their buttons could not be clicked; with `position: absolute` the backdrop is below the dialog again |
 
 ### Patches (`patches/`, applied in order to `upstream/`)
 
