@@ -1,3 +1,23 @@
-node_modules/
+/node_modules/*
+# the backend's runtime packages (socket.io and what it needs) ship in the repo, so acdev build needs no bun install
+!/node_modules/socket.io/
+!/node_modules/accepts/
+!/node_modules/mime-types/
+!/node_modules/mime-db/
+!/node_modules/negotiator/
+!/node_modules/cors/
+!/node_modules/object-assign/
+!/node_modules/vary/
+!/node_modules/debug/
+!/node_modules/ms/
+!/node_modules/engine.io/
+!/node_modules/cookie/
+!/node_modules/engine.io-parser/
+!/node_modules/ws/
+!/node_modules/socket.io-adapter/
+!/node_modules/socket.io-parser/
+!/node_modules/@socket.io/
+/node_modules/@socket.io/*
+!/node_modules/@socket.io/component-emitter/
 .acde/
 .build/
